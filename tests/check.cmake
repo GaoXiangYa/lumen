@@ -1,0 +1,11 @@
+execute_process(COMMAND "${CLI}" inspect ${ARGS}
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if(NOT "${result}" STREQUAL "${STATUS}")
+    message(FATAL_ERROR "Expected exit ${STATUS}, got ${result}\n${output}${error}")
+endif()
+foreach(fragment IN LISTS EXPECTED)
+    string(FIND "${output}${error}" "${fragment}" position)
+    if(position EQUAL -1)
+        message(FATAL_ERROR "Missing '${fragment}' in:\n${output}${error}")
+    endif()
+endforeach()

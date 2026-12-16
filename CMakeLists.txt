@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.20)
+project(lumen LANGUAGES CXX)
+
+include(CTest)
+include(FetchContent)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Keep dependency options local. FETCHCONTENT_SOURCE_DIR_GGUFPP allows offline builds.
+function(lumen_add_ggufpp)
+    set(BUILD_TESTING OFF)
+    set(GGUFPP_BUILD_EXAMPLES OFF)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(ggufpp
+        URL https://codeload.github.com/GaoXiangYa/ggufpp/tar.gz/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4
+        URL_HASH SHA256=4d9b4ffc87b3970ba0c8f0b0364aced7dcd624f5795bed0da1dd8279f8d43877)
+    FetchContent_MakeAvailable(ggufpp)
+endfunction()
+lumen_add_ggufpp()
+
+option(LUMEN_SANITIZERS "Enable ASan and UBSan on GCC or Clang" OFF)
+if(MSVC)
+    add_compile_options(/W4 /permissive-)
+else()
+    add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+    if(LUMEN_SANITIZERS)
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    endif()
+endif()
+
+add_library(lumen_core STATIC
+    src/io/inspect.cpp
+    src/models/qwen35/config.cpp
+    src/models/qwen35/weights.cpp)
+target_compile_features(lumen_core PUBLIC cxx_std_20)
+target_include_directories(lumen_core PUBLIC include PRIVATE src)
+target_link_libraries(lumen_core PRIVATE ggufpp::ggufpp)
+
+add_executable(lumen apps/lumen.cpp)
+target_link_libraries(lumen PRIVATE lumen_core)
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

@@ -1,0 +1,148 @@
+// A tiny, independent GGUF writer for directory tests. Tensor payloads are zeroes.
+#include "gguf_sample.hpp"
+
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+#include <string_view>
+
+namespace lumen::test {
+namespace {
+using Bytes = std::string;
+
+void u32(Bytes& out, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<char>(value & 0xffU));
+        value >>= 8;
+    }
+}
+
+void u64(Bytes& out, std::uint64_t value) {
+    u32(out, static_cast<std::uint32_t>(value));
+    u32(out, static_cast<std::uint32_t>(value >> 32));
+}
+
+void string_field(Bytes& out, std::string_view text) {
+    u64(out, text.size());
+    out.append(text);
+}
+
+void align(Bytes& bytes) {
+    while (bytes.size() % 32 != 0) {
+        bytes.push_back('\0');
+    }
+}
+
+} // namespace
+
+auto make_gguf(Sample sample) -> std::string {
+    Bytes metadata;
+    std::uint64_t entries = 0;
+    const auto field = [&](std::string_view key, std::uint32_t type) {
+        ++entries;
+        string_field(metadata, key);
+        u32(metadata, type);
+    };
+    const auto dimension = [&](const std::string& name, std::uint32_t value) {
+        field("qwen35." + name, 4); // UINT32
+        u32(metadata, value);
+    };
+
+    field("general.architecture", 8);
+    string_field(metadata, sample == Sample::wrong_arch ? "qwen35moe" : "qwen35");
+    field("tokenizer.ggml.tokens", 9);
+    u32(metadata, 8); // STRING[]
+    u64(metadata, 3);
+    for (const auto* token : {"a", "b", "c"}) {
+        string_field(metadata, token);
+    }
+    dimension("block_count", 2);
+    dimension("context_length", 16);
+    dimension("embedding_length", 4);
+    dimension("feed_forward_length", 8);
+    dimension("attention.head_count", 2);
+    dimension("attention.head_count_kv", 1);
+    dimension("attention.key_length", 2);
+    dimension("attention.value_length", 2);
+    dimension("rope.dimension_count", 2);
+    dimension("ssm.group_count", 1);
+    dimension("ssm.time_step_rank", 2);
+    dimension("ssm.state_size", 2);
+    dimension("ssm.inner_size", 4);
+    dimension("ssm.conv_kernel", 3);
+    const bool explicit_layers = sample == Sample::explicit_layers;
+    dimension("full_attention_interval", sample == Sample::zero_interval ? 0 : 2);
+    if (explicit_layers) {
+        field("qwen35.attention.recurrent_layers", 9);
+        u32(metadata, 7); // BOOL[]
+        u64(metadata, 2);
+        metadata.append("\0\1", 2);
+    }
+
+    Bytes directory;
+    Bytes data;
+    std::uint64_t tensors = 0;
+    const auto tensor = [&](const std::string& name, std::initializer_list<std::uint32_t> shape,
+                            bool bf16 = false) {
+        ++tensors;
+        string_field(directory, name);
+        u32(directory, static_cast<std::uint32_t>(shape.size()));
+        std::size_t bytes = bf16 ? 2 : 4;
+        for (auto dim : shape) {
+            u64(directory, dim);
+            bytes *= dim;
+        }
+        u32(directory, bf16 ? 30 : 0);
+        align(data);
+        u64(directory, data.size());
+        data.resize(data.size() + bytes);
+    };
+    tensor("token_embd.weight", {4, 3}, true);
+    tensor("output_norm.weight", {4});
+    if (explicit_layers) {
+        tensor("output.weight", {4, 3});
+    }
+    for (const std::string prefix : {"blk.0.", "blk.1."}) {
+        tensor(prefix + "attn_norm.weight", {4});
+        tensor(prefix + "post_attention_norm.weight", {4});
+        tensor(prefix + "ffn_gate.weight", {4, 8});
+        tensor(prefix + "ffn_up.weight", {4, 8});
+        tensor(prefix + "ffn_down.weight", {8, 4});
+    }
+
+    const std::string linear = explicit_layers ? "blk.1." : "blk.0.";
+    tensor(linear + "attn_qkv.weight", {4, 8});
+    tensor(linear + "attn_gate.weight", {4, 4});
+    tensor(linear + "ssm_conv1d.weight", {3, 8});
+    tensor(linear + "ssm_dt.bias", {2});
+    if (sample != Sample::bad_weights) {
+        tensor(linear + "ssm_a", {2});
+    }
+    tensor(linear + "ssm_alpha.weight", {4, 2});
+    tensor(linear + "ssm_beta.weight", {4, 2});
+    tensor(linear + "ssm_norm.weight", {2});
+    tensor(linear + "ssm_out.weight", {4, 4});
+
+    const std::string full = explicit_layers ? "blk.0." : "blk.1.";
+    if (sample == Sample::bad_weights) {
+        tensor(full + "attn_q.weight", {8, 4});
+    } else {
+        tensor(full + "attn_q.weight", {4, 8});
+    }
+    tensor(full + "attn_k.weight", {4, 2});
+    tensor(full + "attn_v.weight", {4, 2});
+    tensor(full + "attn_q_norm.weight", {2});
+    tensor(full + "attn_k_norm.weight", {2});
+    tensor(full + "attn_output.weight", {4, 4});
+
+    Bytes header = "GGUF";
+    u32(header, sample == Sample::wrong_version ? 2 : 3);
+    u64(header, tensors);
+    u64(header, entries);
+    header += metadata + directory;
+    align(header);
+    header += data;
+    return header;
+}
+
+} // namespace lumen::test

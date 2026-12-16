@@ -1,0 +1,39 @@
+find_package(GTest REQUIRED)
+include(GoogleTest)
+
+add_library(gguf_sample STATIC gguf_sample.cpp)
+target_compile_features(gguf_sample PUBLIC cxx_std_20)
+
+add_executable(lumen_tests qwen35_test.cpp)
+target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(lumen_tests PRIVATE lumen_core ggufpp::ggufpp gguf_sample GTest::gtest_main)
+gtest_discover_tests(lumen_tests PROPERTIES LABELS unit)
+
+# Only the CLI integration tests need files on disk.
+add_executable(lumen_fixtures fixtures.cpp)
+target_link_libraries(lumen_fixtures PRIVATE gguf_sample)
+add_test(NAME make_fixtures COMMAND lumen_fixtures)
+set_tests_properties(make_fixtures PROPERTIES FIXTURES_SETUP models LABELS cli)
+
+# Check both the exit code and the diagnostic, including failure cases.
+function(inspect_test name status expected)
+    add_test(NAME ${name} COMMAND ${CMAKE_COMMAND}
+        "-DCLI=$<TARGET_FILE:lumen>" "-DARGS=${ARGN}"
+        "-DSTATUS=${status}" "-DEXPECTED=${expected}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check.cmake")
+    set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED models LABELS cli)
+endfunction()
+
+# At 16 positions: 16 * 8 bytes of KV, 32 bytes of recurrence, 64 of convolution.
+inspect_test(summary 0 "1 DeltaNet, 1 full attention;tied to token_embd;Total: 224 bytes;f32: 26;bf16: 1" tiny.gguf)
+inspect_test(directory 0 "Recurrent (FP32): 32 bytes;Convolution (FP32): 64 bytes;Total: 128 bytes;blk.0.ssm_conv1d.weight [3, 8] f32 | 96 bytes @" tiny.gguf --tensors --context 4)
+inspect_test(explicit_layers 0 "independent;Required tensor shapes: OK" explicit.gguf)
+inspect_test(architecture 1 "expected qwen35, got qwen35moe" moe.gguf)
+inspect_test(version 1 "expected GGUF v3, got v2" v2.gguf)
+inspect_test(interval 1 "full_attention_interval" interval.gguf)
+inspect_test(weights 1 "missing tensor: blk.0.ssm_a;blk.1.attn_q.weight: expected [4, 8], got [8, 4]" bad-weights.gguf)
+inspect_test(truncated 1 "at byte" truncated.gguf)
+inspect_test(context_limit 1 "expected 1..16, got 17" tiny.gguf --context 17)
+inspect_test(context_zero 2 "positive integer" tiny.gguf --context 0)
+inspect_test(context_invalid 2 "positive integer" tiny.gguf --context 4x)
+inspect_test(unknown_flag 2 "Invalid argument" tiny.gguf --unknown)
