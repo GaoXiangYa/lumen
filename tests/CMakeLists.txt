@@ -9,6 +9,7 @@ add_executable(lumen_tests
     weight_reader_test.cpp
     cpu_model_test.cpp
     delta_net_test.cpp
+    full_attention_test.cpp
     cpu_ops_test.cpp)
 target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(lumen_tests PRIVATE lumen_core ggufpp::ggufpp gguf_sample GTest::gtest_main)

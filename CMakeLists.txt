@@ -37,6 +37,7 @@ add_library(lumen_core STATIC
     src/models/qwen35/config.cpp
     src/models/qwen35/cpu_model.cpp
     src/models/qwen35/delta_net.cpp
+    src/models/qwen35/full_attention.cpp
     src/models/qwen35/weights.cpp)
 target_compile_features(lumen_core PUBLIC cxx_std_20)
 target_include_directories(lumen_core PUBLIC include PRIVATE src)
