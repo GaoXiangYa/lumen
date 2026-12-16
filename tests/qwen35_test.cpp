@@ -22,6 +22,8 @@ TEST(ModelConfig, DerivesLayerKindsFromInterval) {
     const auto config = read_config(document());
     EXPECT_EQ(config.layers, (std::vector{LayerKind::delta_net, LayerKind::full_attention}));
     EXPECT_EQ(config.hidden, 4U);
+    EXPECT_EQ(config.rope_base, 10000.F);
+    EXPECT_EQ(config.rms_epsilon, 1e-6F);
     EXPECT_EQ(config.intermediate, 8U);
     EXPECT_EQ(config.vocab, 3U);
     EXPECT_EQ(config.max_context, 16U);

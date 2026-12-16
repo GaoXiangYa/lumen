@@ -31,6 +31,7 @@ else()
 endif()
 
 add_library(lumen_core STATIC
+    src/backends/cpu/ops.cpp
     src/io/inspect.cpp
     src/io/weight_reader.cpp
     src/models/qwen35/config.cpp

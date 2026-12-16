@@ -2,6 +2,7 @@
 #include "model.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -66,6 +67,13 @@ auto read_config(const ggufpp::Document& doc) -> ModelConfig {
         }
         return value;
     };
+    const auto positive_float = [&](std::string_view key) {
+        const auto value = metadata<float>(doc, key);
+        if (!std::isfinite(value) || value <= 0) {
+            throw std::runtime_error(std::string{key} + ": expected a positive finite float");
+        }
+        return value;
+    };
     const auto blocks = dimension("block_count", 32);
     const auto& tokens = metadata<ggufpp::MetadataArray>(doc, "tokenizer.ggml.tokens");
     if (tokens.element_type() != ggufpp::value_type::string || tokens.size() == 0) {
@@ -81,6 +89,8 @@ auto read_config(const ggufpp::Document& doc) -> ModelConfig {
         .kv_heads = dimension("attention.head_count_kv", 4),
         .head_dim = dimension("attention.key_length", 256),
         .rotary_dim = dimension("rope.dimension_count", 256),
+        .rope_base = positive_float("qwen35.rope.freq_base"),
+        .rms_epsilon = positive_float("qwen35.attention.layer_norm_rms_epsilon"),
         .key_heads = dimension("ssm.group_count", 16),
         .value_heads = dimension("ssm.time_step_rank", 32),
         .state_dim = dimension("ssm.state_size", 128),

@@ -20,6 +20,8 @@ struct ModelConfig {
     std::uint32_t kv_heads;
     std::uint32_t head_dim;
     std::uint32_t rotary_dim;
+    float rope_base;
+    float rms_epsilon;
     std::uint32_t key_heads;
     std::uint32_t value_heads;
     std::uint32_t state_dim;

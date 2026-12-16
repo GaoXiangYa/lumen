@@ -97,6 +97,10 @@ auto make_gguf(Sample sample) -> std::string {
     dimension("attention.key_length", 2);
     dimension("attention.value_length", 2);
     dimension("rope.dimension_count", 2);
+    field("qwen35.rope.freq_base", 6);
+    u32(metadata, std::bit_cast<std::uint32_t>(10000.F));
+    field("qwen35.attention.layer_norm_rms_epsilon", 6);
+    u32(metadata, std::bit_cast<std::uint32_t>(1e-6F));
     dimension("ssm.group_count", 1);
     dimension("ssm.time_step_rank", 2);
     dimension("ssm.state_size", 2);
