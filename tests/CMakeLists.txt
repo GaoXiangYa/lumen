@@ -7,6 +7,9 @@ target_compile_features(gguf_sample PUBLIC cxx_std_20)
 add_executable(lumen_tests qwen35_test.cpp weight_reader_test.cpp cpu_model_test.cpp)
 target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(lumen_tests PRIVATE lumen_core ggufpp::ggufpp gguf_sample GTest::gtest_main)
+if(LUMEN_TOKENIZER)
+    target_sources(lumen_tests PRIVATE byte_bpe_test.cpp)
+endif()
 gtest_discover_tests(lumen_tests PROPERTIES LABELS unit)
 
 # Only the CLI integration tests need files on disk.

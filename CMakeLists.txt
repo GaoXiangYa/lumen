@@ -40,6 +40,13 @@ target_compile_features(lumen_core PUBLIC cxx_std_20)
 target_include_directories(lumen_core PUBLIC include PRIVATE src)
 target_link_libraries(lumen_core PRIVATE ggufpp::ggufpp)
 
+option(LUMEN_TOKENIZER "Build Qwen3.5 text support with ICU" ON)
+if(LUMEN_TOKENIZER)
+    find_package(ICU REQUIRED COMPONENTS uc i18n)
+    target_sources(lumen_core PRIVATE src/tokenizer/byte_bpe.cpp)
+    target_link_libraries(lumen_core PRIVATE ICU::uc ICU::i18n)
+endif()
+
 add_executable(lumen apps/lumen.cpp)
 target_link_libraries(lumen PRIVATE lumen_core)
 
