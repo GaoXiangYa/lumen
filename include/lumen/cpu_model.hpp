@@ -25,6 +25,9 @@ class CpuModel {
     // Row-major [ids.size(), hidden_size()]. No tokenizer or chat template involved.
     [[nodiscard]] auto embed(std::span<const TokenId> ids) -> std::vector<float>;
 
+    // One already-normalized hidden vector -> raw logits, without softmax or sampling.
+    [[nodiscard]] auto project(std::span<const float> hidden) -> std::vector<float>;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

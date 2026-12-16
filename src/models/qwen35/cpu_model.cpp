@@ -3,6 +3,8 @@
 #include "io/weight_reader.hpp"
 #include "model.hpp"
 
+#include <algorithm>
+#include <numeric>
 #include <stdexcept>
 
 namespace lumen {
@@ -53,6 +55,32 @@ auto CpuModel::embed(std::span<const TokenId> ids) -> std::vector<float> {
         rows = rows.subspan(hidden_size());
     }
     return output;
+}
+
+auto CpuModel::project(std::span<const float> hidden) -> std::vector<float> {
+    if (hidden.size() != hidden_size()) {
+        throw std::invalid_argument("projection expects " + std::to_string(hidden_size()) +
+                                    " values, got " + std::to_string(hidden.size()));
+    }
+    // Tied models use the same rows for lookup and output. Each logit is the
+    // dot product of one vocabulary row with the final normalized hidden state.
+    const auto& doc = impl_->weights.document();
+    const auto* name = doc.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
+    std::vector<float> logits(vocab_size());
+
+    // Keep the reference path usable without materializing a second FP32 weight table.
+    constexpr std::size_t rows_per_block = 128;
+    std::vector<float> block(std::min(rows_per_block, vocab_size()) * hidden_size());
+    for (std::size_t first = 0; first < vocab_size(); first += rows_per_block) {
+        const auto count = std::min(rows_per_block, vocab_size() - first);
+        auto rows = std::span{block}.first(count * hidden_size());
+        impl_->weights.read(name, first * hidden_size(), rows);
+        for (auto& logit : std::span{logits}.subspan(first, count)) {
+            logit = std::inner_product(hidden.begin(), hidden.end(), rows.begin(), 0.0F);
+            rows = rows.subspan(hidden_size());
+        }
+    }
+    return logits;
 }
 
 } // namespace lumen

@@ -30,5 +30,18 @@ TEST(CpuModel, ChecksDirectoryAndEncodingBeforeReadingRows) {
         EXPECT_THROW((void)CpuModel{sample.path()}, std::runtime_error);
     }
 }
+TEST(CpuModel, TiedProjectionUsesEmbeddingRowsWithoutSoftmax) {
+    const SampleFile sample{Sample::numeric};
+    CpuModel model{sample.path()};
+    const auto row = model.embed(std::array<TokenId, 1>{0});
+    EXPECT_EQ(model.project(row), (std::vector{5.25F, -2.F, 0.F}));
+    EXPECT_THROW((void)model.project(std::array{1.F, 2.F}), std::invalid_argument);
+}
+
+TEST(CpuModel, IndependentProjectionUsesOutputMatrix) {
+    const SampleFile sample{Sample::explicit_layers};
+    CpuModel model{sample.path()};
+    EXPECT_EQ(model.project(std::array{1.F, 2.F, 3.F, 4.F}), (std::vector{1.F, -4.F, 30.F}));
+}
 } // namespace
 } // namespace lumen::test
