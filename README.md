@@ -2,11 +2,13 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**当前进度为 M0。** 已实现 `lumen inspect`，可检查 Qwen3.5 Dense 单文件小端 GGUF v3，核对主干张量形状并估算每个请求的状态占用。分词、权重数值读取和推理将在后续阶段实现。
+**已完成 M1。** Lumen 可以检查 Qwen3.5 Dense GGUF、编码和解码文本、按需读取 BF16/F32 权重，并在 CPU 上执行词嵌入和输出投影。解码层前向计算与文本生成分别安排在 M2 和 M3。
 
 ## 构建与试用
 
-需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。M0 无需 CUDA、Rust 或 Python。
+需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。M1 无需 CUDA、Rust 或 Python。
+
+默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。若只需要检查文件、按 ID 提取嵌入和执行投影，追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -39,6 +41,50 @@ ctest --test-dir build --output-on-failure
 
 从 [CLI 入口](apps/lumen.cpp) 跟到 [文件检查](src/io/inspect.cpp)，再阅读 [模型配置与状态估算](src/models/qwen35/config.cpp) 和 [权重形状检查](src/models/qwen35/weights.cpp)，即可走完 M0 的代码路径。
 
+### M1 实验：从文本到向量
+
+使用上表的 0.8B BF16 文件。命令行用逗号分隔 ID 和浮点数，列表中不加空格。
+
+```sh
+model=Qwen3.5-0.8B-BF16.gguf
+./build/lumen tokenize "$model" --text "你好，Lumen"
+# 109266,3709,43,26994
+./build/lumen detokenize "$model" --ids 109266,3709,43,26994
+# 你好，Lumen
+./build/lumen embed "$model" --ids 109266,3709,43,26994
+# 按输入顺序输出四行，每行 1024 个 FP32 数值
+```
+
+默认识别 GGUF 中的控制符和用户定义标记，保留原有标记，不自动插入 BOS、EOS 或聊天模板。把含有 `<|im_end|>` 的输入当作普通文本处理时，使用 `./build/lumen tokenize "$model" --text "<|im_end|>" --literal`。`detokenize` 直接写出解码后的字节，不追加换行。
+
+用 CTest 生成的非零微型权重可以手算投影。这里把第一行嵌入直接用作测试向量，单独检查输出矩阵。完整模型的投影输入应来自最后一次 RMSNorm。
+
+```sh
+./build/lumen embed build/tests/numeric.gguf --ids 0,2
+# 1,-2,0.5,0
+# -1,0,2,1
+./build/lumen project build/tests/numeric.gguf --hidden 1,-2,0.5,0
+# 5.25,-2,0
+```
+
+`project` 按词表 ID 顺序输出全部原始 logits。第一个分数是第一行与自身的点积，即 1 + 4 + 0.25 = 5.25。真实模型的输出可达数十万个数值。当前参考实现按 128 行分块读取输出矩阵，每次投影都会重新读取权重。共享输出权重时直接读词嵌入表。
+
+C++ 入口为 [Tokenizer](include/lumen/tokenizer.hpp) 和 [CpuModel](include/lumen/cpu_model.hpp)。[WeightReader](src/io/weight_reader.cpp) 支持读取整个张量或连续切片，统一转换为 FP32。CPU 模型在读取数值前检查主干形状及编码，暂不支持量化权重计算。
+
+### M1 对照测试
+
+可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 使用上表指定版本的 0.8B BF16 文件。测试不会自动下载模型。
+
+```sh
+cmake -S . -B build-reference -DCMAKE_BUILD_TYPE=Release \
+    -DLUMEN_TEST_MODEL="$PWD/Qwen3.5-0.8B-BF16.gguf"
+cmake --build build-reference --target lumen_reference_tests --parallel
+ctest --test-dir build-reference -L reference --output-on-failure
+```
+
+- 分词基准使用 Hugging Face tokenizers 0.22.2 与 [Qwen 官方词表和分词配置](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/2fc06364715b967f1860aea9cf38778875588b17/tokenizer.json)。开发时另做了 1,013 条混合文本对照，ID 全部一致。仓库保留了其中的代表性输入。
+- 数值基准直接解码原文件中的 BF16 嵌入行和 F32 权重，用双精度累加第 0 行与第 0、1、248045 行的点积，允许 FP32 结果与基准相差 `1e-6`。开发时使用原文件的元数据、张量目录和上述抽样权重区间构造稀疏文件，只核对已取得的数值，未校验全部权重。
+
 ## 第一个可用版本
 
 **v0.1 的目标是在 CPU 上，用一个 Qwen3.5-0.8B GGUF 文件完成单请求、纯文本、贪心生成。** 读者可以查看输入 token、逐层张量形状、状态占用和下一 token 的候选分数。保留这条参考路径，后续 CUDA、量化和批处理都用它做对照。
@@ -54,7 +100,6 @@ ctest --test-dir build --output-on-failure
 以下命令用于定义后续阶段的验收场景，暂未实现。
 
 ```sh
-lumen tokenize model.gguf --text "你好，Lumen"
 lumen generate model.gguf --device cpu --prompt "春天的第一场雨" --max-new-tokens 32 --greedy
 lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-new-tokens 32 --greedy
 ```
@@ -122,9 +167,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ### 2. 只给一个 GGUF，也要能正确分词
 
-从 `tokenizer.ggml.*` 读取词表、合并规则、token 类型和特殊 ID。样本的 `model` 为 `gpt2`，但 `pre` 为 `qwen35`。按 Qwen3.5 预分词规则在内存构造配置，通过 [tokenizers-cpp](https://github.com/mlc-ai/tokenizers-cpp) 的 `FromBlobJSON` 验证，不要求用户另备 `tokenizer.json`。如果该路径无法忠实复现预分词，就在适配层补齐规则并重新对照。
-
-该库的 Hugging Face 绑定需要 Rust/Cargo 构建。将它隔离在文本入口，让 `inspect`、算子测试和 token ID 推理可以独立构建。原始文本、聊天模板插入的控制符、生成停止条件分开测试，避免重复添加特殊 token。
+从 `tokenizer.ggml.*` 读取词表、合并规则、token 类型和 EOS ID。样本的 `model` 为 `gpt2`，`pre` 为 `qwen35`。[分词器](src/tokenizer/tokenizer.cpp) 先识别特殊标记，再用 ICU 对普通文本做 NFC 规范化，按 Qwen3.5 的 Unicode 正则划分片段。[字节级 BPE](src/tokenizer/byte_bpe.cpp) 在每个片段内按 GGUF 记录的优先级合并。解码时先拼接字节，避免拆开一个跨 token 的字符。运行时只读取一个 GGUF 文件。
 
 ### 3. 同一套代码覆盖四种尺寸
 
@@ -144,7 +187,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
 | M0 · 查看模型（已完成） | CMake、CPU 构建、CTest、ggufpp 接入、`inspect` | 复现样本目录与状态预算。错误架构、缺失权重、错误维度有明确诊断 |
-| M1 · 文本与权重 | `tokenize`、token ID 入口、BF16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
+| M1 · 文本与权重（已完成） | `tokenize`、token ID 入口、BF16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
 | M2 · 前四层 | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
 | M3 · v0.1 | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
