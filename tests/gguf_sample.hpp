@@ -8,6 +8,8 @@ enum class Sample {
     normal,
     tokenizer,
     numeric,
+    decoder,
+    fused_decoder,
     unsupported_encoding,
     explicit_layers,
     wrong_arch,

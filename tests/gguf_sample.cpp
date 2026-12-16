@@ -88,7 +88,10 @@ auto make_gguf(Sample sample) -> std::string {
     for (const auto* token : {"a", "b", "c"}) {
         string_field(metadata, token);
     }
-    dimension("block_count", 2);
+    const bool fused = sample == Sample::fused_decoder;
+    const bool decoder = fused || sample == Sample::decoder;
+    const unsigned blocks = decoder ? 4 : 2;
+    dimension("block_count", blocks);
     dimension("context_length", 16);
     dimension("embedding_length", 4);
     dimension("feed_forward_length", 8);
@@ -107,7 +110,7 @@ auto make_gguf(Sample sample) -> std::string {
     dimension("ssm.inner_size", 4);
     dimension("ssm.conv_kernel", 3);
     const bool explicit_layers = sample == Sample::explicit_layers;
-    dimension("full_attention_interval", sample == Sample::zero_interval ? 0 : 2);
+    dimension("full_attention_interval", sample == Sample::zero_interval ? 0 : blocks);
     if (explicit_layers) {
         field("qwen35.attention.recurrent_layers", 9);
         u32(metadata, 7); // BOOL[]
@@ -118,6 +121,7 @@ auto make_gguf(Sample sample) -> std::string {
     Bytes directory;
     Bytes data;
     std::uint64_t tensors = 0;
+    std::size_t element = 0;
     const auto tensor = [&](const std::string& name, std::initializer_list<std::uint32_t> shape,
                             bool bf16 = false) {
         ++tensors;
@@ -131,10 +135,24 @@ auto make_gguf(Sample sample) -> std::string {
         u32(directory, bf16 ? (sample == Sample::unsupported_encoding ? 1 : 30) : 0);
         align(data);
         u64(directory, data.size());
-        data.resize(data.size() + bytes);
+        if (decoder && name.starts_with("blk.")) {
+            // A deterministic, nonzero stream shared by split and fused layouts.
+            // The running element index ignores GGUF alignment padding.
+            for (std::size_t i = 0; i < bytes / sizeof(float); ++i) {
+                const float value =
+                    name.ends_with("norm.weight") ? 1.F
+                    : name.ends_with("ssm_a")
+                        ? -1.F
+                        : static_cast<float>(static_cast<int>((element * 17 + 5) % 37) - 18) / 32.F;
+                u32(data, std::bit_cast<std::uint32_t>(value));
+                ++element;
+            }
+        } else {
+            data.resize(data.size() + bytes);
+        }
     };
     tensor("token_embd.weight", {4, 3}, true);
-    if (sample == Sample::numeric || explicit_layers) {
+    if (sample == Sample::numeric || explicit_layers || decoder) {
         // Three non-square embedding rows stored as little-endian BF16.
         data.clear();
         for (float value : {1.F, -2.F, 0.5F, 0.F, 0.F, 1.F, 0.F, 2.F, -1.F, 0.F, 2.F, 1.F}) {
@@ -144,7 +162,7 @@ auto make_gguf(Sample sample) -> std::string {
         }
     }
     tensor("output_norm.weight", {4});
-    if (sample == Sample::numeric || explicit_layers) {
+    if (sample == Sample::numeric || explicit_layers || decoder) {
         data.resize(data.size() - 4 * sizeof(float));
         for (float value : {0.125F, -3.5F, 2.F, 1.F}) {
             u32(data, std::bit_cast<std::uint32_t>(value));
@@ -157,7 +175,8 @@ auto make_gguf(Sample sample) -> std::string {
             u32(data, std::bit_cast<std::uint32_t>(value));
         }
     }
-    for (const std::string prefix : {"blk.0.", "blk.1."}) {
+    for (unsigned i = 0; i < blocks; ++i) {
+        const auto prefix = "blk." + std::to_string(i) + ".";
         tensor(prefix + "attn_norm.weight", {4});
         tensor(prefix + "post_attention_norm.weight", {4});
         tensor(prefix + "ffn_gate.weight", {4, 8});
@@ -165,27 +184,41 @@ auto make_gguf(Sample sample) -> std::string {
         tensor(prefix + "ffn_down.weight", {8, 4});
     }
 
-    const std::string linear = explicit_layers ? "blk.1." : "blk.0.";
-    tensor(linear + "attn_qkv.weight", {4, 8});
-    tensor(linear + "attn_gate.weight", {4, 4});
-    tensor(linear + "ssm_conv1d.weight", {3, 8});
-    tensor(linear + "ssm_dt.bias", {2});
-    if (sample != Sample::bad_weights) {
-        tensor(linear + "ssm_a", {2});
+    for (unsigned i = 0; i + 1 < blocks; ++i) {
+        const auto linear = "blk." + std::to_string(explicit_layers ? 1U : i) + ".";
+        if (fused) {
+            tensor(linear + "attn_qkv_gate.weight", {4, 12});
+        } else {
+            tensor(linear + "attn_qkv.weight", {4, 8});
+            tensor(linear + "attn_gate.weight", {4, 4});
+        }
+        tensor(linear + "ssm_conv1d.weight", {3, 8});
+        tensor(linear + "ssm_dt.bias", {2});
+        if (sample != Sample::bad_weights) {
+            tensor(linear + "ssm_a", {2});
+        }
+        if (fused) {
+            tensor(linear + "ssm_beta_alpha.weight", {4, 4});
+        } else {
+            tensor(linear + "ssm_beta.weight", {4, 2});
+            tensor(linear + "ssm_alpha.weight", {4, 2});
+        }
+        tensor(linear + "ssm_norm.weight", {2});
+        tensor(linear + "ssm_out.weight", {4, 4});
     }
-    tensor(linear + "ssm_alpha.weight", {4, 2});
-    tensor(linear + "ssm_beta.weight", {4, 2});
-    tensor(linear + "ssm_norm.weight", {2});
-    tensor(linear + "ssm_out.weight", {4, 4});
 
-    const std::string full = explicit_layers ? "blk.0." : "blk.1.";
-    if (sample == Sample::bad_weights) {
-        tensor(full + "attn_q.weight", {8, 4});
+    const auto full = "blk." + std::to_string(explicit_layers ? 0U : blocks - 1) + ".";
+    if (fused) {
+        tensor(full + "attn_qkv.weight", {4, 12});
     } else {
-        tensor(full + "attn_q.weight", {4, 8});
+        if (sample == Sample::bad_weights) {
+            tensor(full + "attn_q.weight", {8, 4});
+        } else {
+            tensor(full + "attn_q.weight", {4, 8});
+        }
+        tensor(full + "attn_k.weight", {4, 2});
+        tensor(full + "attn_v.weight", {4, 2});
     }
-    tensor(full + "attn_k.weight", {4, 2});
-    tensor(full + "attn_v.weight", {4, 2});
     tensor(full + "attn_q_norm.weight", {2});
     tensor(full + "attn_k_norm.weight", {2});
     tensor(full + "attn_output.weight", {4, 4});
