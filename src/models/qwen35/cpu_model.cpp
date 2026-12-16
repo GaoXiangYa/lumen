@@ -1,0 +1,58 @@
+#include <lumen/cpu_model.hpp>
+
+#include "io/weight_reader.hpp"
+#include "model.hpp"
+
+#include <stdexcept>
+
+namespace lumen {
+
+struct CpuModel::Impl {
+    WeightReader weights;
+    qwen35::ModelConfig config;
+
+    explicit Impl(const std::filesystem::path& path)
+        : weights{path}, config{qwen35::read_config(weights.document())} {
+        qwen35::validate_weights(weights.document(), config);
+        for (const auto& tensor : weights.document().tensors()) {
+            if (tensor.type != ggufpp::tensor_type::bf16 &&
+                tensor.type != ggufpp::tensor_type::f32) {
+                throw std::runtime_error(tensor.name + ": expected bf16 or f32, got " +
+                                         std::string{ggufpp::layout_of(tensor.type)->name});
+            }
+        }
+    }
+};
+
+CpuModel::CpuModel(const std::filesystem::path& path) : impl_{std::make_unique<Impl>(path)} {}
+CpuModel::~CpuModel() = default;
+CpuModel::CpuModel(CpuModel&&) noexcept = default;
+auto CpuModel::operator=(CpuModel&&) noexcept -> CpuModel& = default;
+
+auto CpuModel::hidden_size() const -> std::size_t { return impl_->config.hidden; }
+auto CpuModel::vocab_size() const -> std::size_t { return impl_->config.vocab; }
+
+auto CpuModel::embed(std::span<const TokenId> ids) -> std::vector<float> {
+    if (ids.size() > impl_->config.max_context ||
+        ids.size() > std::vector<float>{}.max_size() / hidden_size()) {
+        throw std::length_error("embedding input exceeds context or buffer limit");
+    }
+    for (const auto id : ids) {
+        if (id >= vocab_size()) {
+            throw std::out_of_range("token ID " + std::to_string(id) + " outside vocabulary");
+        }
+    }
+
+    // GGUF dimensions [hidden, vocab] make each token's hidden vector contiguous.
+    // Fetch only the requested rows, preserving order and repeated IDs.
+    std::vector<float> output(ids.size() * hidden_size());
+    auto rows = std::span{output};
+    for (const auto id : ids) {
+        impl_->weights.read("token_embd.weight", std::uint64_t{id} * hidden_size(),
+                            rows.first(hidden_size()));
+        rows = rows.subspan(hidden_size());
+    }
+    return output;
+}
+
+} // namespace lumen
