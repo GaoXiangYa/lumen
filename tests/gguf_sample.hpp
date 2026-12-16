@@ -6,6 +6,7 @@ namespace lumen::test {
 
 enum class Sample {
     normal,
+    tokenizer,
     numeric,
     unsupported_encoding,
     explicit_layers,

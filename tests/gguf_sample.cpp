@@ -1,5 +1,6 @@
 // A tiny, independent GGUF writer for directory tests. Most payloads are zeroes.
 #include "gguf_sample.hpp"
+#include "bpe_vocab.hpp"
 
 #include <bit>
 #include <cstdint>
@@ -51,6 +52,36 @@ auto make_gguf(Sample sample) -> std::string {
 
     field("general.architecture", 8);
     string_field(metadata, sample == Sample::wrong_arch ? "qwen35moe" : "qwen35");
+    if (sample == Sample::tokenizer) {
+        const BpeVocab vocab;
+        field("tokenizer.ggml.model", 8);
+        string_field(metadata, "gpt2");
+        field("tokenizer.ggml.pre", 8);
+        string_field(metadata, "qwen35");
+        const auto strings = [&](std::string_view key, const auto& values) {
+            field(key, 9);
+            u32(metadata, 8);
+            u64(metadata, values.size());
+            for (const auto& value : values) {
+                string_field(metadata, value);
+            }
+        };
+        strings("tokenizer.ggml.tokens", vocab.tokens);
+        strings("tokenizer.ggml.merges", vocab.merges);
+        field("tokenizer.ggml.token_type", 9);
+        u32(metadata, 5); // INT32[]
+        u64(metadata, vocab.types.size());
+        for (const auto type : vocab.types) {
+            u32(metadata, static_cast<std::uint32_t>(type));
+        }
+        field("tokenizer.ggml.eos_token_id", 4);
+        u32(metadata, 261);
+        Bytes header = "GGUF";
+        u32(header, 3);
+        u64(header, 0);
+        u64(header, entries);
+        return header + metadata;
+    }
     field("tokenizer.ggml.tokens", 9);
     u32(metadata, 8); // STRING[]
     u64(metadata, 3);

@@ -1,3 +1,4 @@
+#include "io/metadata.hpp"
 #include "model.hpp"
 
 #include <algorithm>
@@ -7,18 +8,6 @@
 
 namespace lumen::qwen35 {
 namespace {
-
-template <class T> auto metadata(const ggufpp::Document& doc, std::string_view key) -> const T& {
-    const auto* entry = doc.find_metadata(key);
-    if (!entry) {
-        throw std::runtime_error("missing metadata: " + std::string{key});
-    }
-    const auto* value = entry->get_if<T>();
-    if (!value) {
-        throw std::runtime_error("wrong metadata type: " + std::string{key});
-    }
-    return *value;
-}
 
 auto read_layers(const ggufpp::Document& doc, std::uint32_t count) -> std::vector<LayerKind> {
     constexpr auto key = "qwen35.attention.recurrent_layers";
