@@ -1,0 +1,25 @@
+#pragma once
+
+#include "backends/cpu/ops.hpp"
+#include "model.hpp"
+
+namespace lumen::qwen35 {
+
+struct DeltaState {
+    cpu::Vector history; // [kernel - 1, channels], oldest projected token first
+    cpu::Vector memory;  // [value head, key feature, value feature]
+};
+
+struct DeltaInputs {
+    cpu::Input qkv, z, beta, alpha;
+};
+
+struct DeltaParameters {
+    cpu::Input kernel, dt_bias, decay_rate, norm;
+};
+
+// One token. Projections are computed by the decoder layer.
+[[nodiscard]] auto delta_net(const ModelConfig& config, DeltaInputs x, DeltaParameters weights,
+                             DeltaState& state) -> cpu::Vector;
+
+} // namespace lumen::qwen35
