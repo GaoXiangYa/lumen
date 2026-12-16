@@ -1,4 +1,4 @@
-execute_process(COMMAND "${CLI}" inspect ${ARGS}
+execute_process(COMMAND "${CLI}" ${ARGS}
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT "${result}" STREQUAL "${STATUS}")
     message(FATAL_ERROR "Expected exit ${STATUS}, got ${result}\n${output}${error}")

@@ -1,62 +1,139 @@
+#include <lumen/cpu_model.hpp>
 #include <lumen/inspect.hpp>
+#ifdef LUMEN_TOKENIZER
+#include <lumen/tokenizer.hpp>
+#endif
 
 #include <charconv>
+#include <cmath>
 #include <exception>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
+using Args = std::span<char* const>;
 constexpr std::string_view usage =
     "Usage: lumen inspect MODEL.gguf [--context N] [--tensors]\n"
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
-    "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n";
+    "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
+#ifdef LUMEN_TOKENIZER
+    "       lumen tokenize MODEL.gguf --text TEXT [--literal]\n"
+    "       lumen detokenize MODEL.gguf --ids ID,ID,...\n"
+#endif
+    "       lumen embed MODEL.gguf --ids ID,ID,...\n"
+    "       lumen project MODEL.gguf --hidden X,X,...\n";
 
-auto parse_context(std::string_view text) -> std::uint32_t {
-    std::uint32_t value{};
+struct UsageError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+template <class T> auto parse_number(std::string_view text, const char* message) -> T {
+    T value{};
     const auto* end = text.data() + text.size();
     const auto [next, error] = std::from_chars(text.data(), end, value);
-    if (error != std::errc{} || next != end || value == 0) {
-        throw std::invalid_argument("--context requires a positive integer");
+    if (error != std::errc{} || next != end || !std::isfinite(value)) {
+        throw UsageError(message);
     }
     return value;
+}
+
+template <class T> auto parse_list(Args args, std::string_view flag) -> std::vector<T> {
+    if (args.size() != 2 || args[0] != flag) {
+        throw UsageError("expected " + std::string{flag} + " followed by a comma-separated list");
+    }
+    std::string_view list = args[1];
+    std::vector<T> values;
+    while (true) {
+        const auto comma = list.find(',');
+        values.push_back(parse_number<T>(list.substr(0, comma), "invalid numeric list"));
+        if (comma == std::string_view::npos) {
+            return values;
+        }
+        list.remove_prefix(comma + 1);
+    }
+}
+
+template <class T> void print_row(std::span<const T> values) {
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) {
+            std::cout << ',';
+        }
+        std::cout << values[i];
+    }
+    std::cout << '\n';
+}
+
+auto inspect_options(Args args) -> lumen::InspectOptions {
+    lumen::InspectOptions options;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view flag = args[i];
+        if (flag == "--tensors") {
+            options.list_tensors = true;
+        } else if (flag == "--context" && i + 1 < args.size() && !options.context) {
+            constexpr auto message = "--context requires a positive integer";
+            options.context = parse_number<std::uint32_t>(args[++i], message);
+            if (*options.context == 0) {
+                throw UsageError(message);
+            }
+        } else {
+            throw UsageError("Invalid argument: " + std::string{flag});
+        }
+    }
+    return options;
+}
+
+void run(std::string_view command, const char* path, Args args) {
+    std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
+    if (command == "inspect") {
+        lumen::inspect(path, inspect_options(args), std::cout);
+#ifdef LUMEN_TOKENIZER
+    } else if (command == "tokenize") {
+        const bool literal = args.size() == 3 && args[2] == std::string_view{"--literal"};
+        if ((args.size() != 2 && !literal) || args[0] != std::string_view{"--text"}) {
+            throw UsageError("expected --text TEXT [--literal]");
+        }
+        const auto mode = literal ? lumen::SpecialTokens::literal : lumen::SpecialTokens::recognize;
+        print_row<lumen::TokenId>(lumen::Tokenizer{path}.encode(args[1], mode));
+    } else if (command == "detokenize") {
+        const auto ids = parse_list<lumen::TokenId>(args, "--ids");
+        std::cout << lumen::Tokenizer{path}.decode(ids);
+#endif
+    } else if (command == "embed") {
+        const auto ids = parse_list<lumen::TokenId>(args, "--ids");
+        lumen::CpuModel model{path};
+        const auto rows = model.embed(ids);
+        for (std::size_t i = 0; i < rows.size(); i += model.hidden_size()) {
+            print_row(std::span{rows}.subspan(i, model.hidden_size()));
+        }
+    } else if (command == "project") {
+        const auto hidden = parse_list<float>(args, "--hidden");
+        print_row<float>(lumen::CpuModel{path}.project(hidden));
+    } else {
+        throw UsageError("unknown command: " + std::string{command});
+    }
 }
 } // namespace
 
 auto main(int argc, char** argv) -> int {
-    const std::span args{argv, static_cast<std::size_t>(argc)};
-    if ((args.size() == 2 && args[1] == std::string_view{"--help"}) ||
-        (args.size() == 3 && args[1] == std::string_view{"inspect"} &&
-         args[2] == std::string_view{"--help"})) {
+    const Args args{argv, static_cast<std::size_t>(argc)};
+    if ((args.size() == 2 || args.size() == 3) && args.back() == std::string_view{"--help"}) {
         std::cout << usage;
         return 0;
     }
-    if (args.size() < 3 || args[1] != std::string_view{"inspect"}) {
+    if (args.size() < 3) {
         std::cerr << usage;
         return 2;
     }
-
-    lumen::InspectOptions options;
     try {
-        for (std::size_t i = 3; i < args.size(); ++i) {
-            const std::string_view flag = args[i];
-            if (flag == "--tensors") {
-                options.list_tensors = true;
-            } else if (flag == "--context" && i + 1 < args.size() && !options.context) {
-                options.context = parse_context(args[++i]);
-            } else {
-                std::cerr << "Invalid argument: " << flag << '\n' << usage;
-                return 2;
-            }
-        }
-    } catch (const std::invalid_argument& error) {
+        run(args[1], args[2], args.subspan(3));
+    } catch (const UsageError& error) {
         std::cerr << error.what() << '\n' << usage;
         return 2;
-    }
-
-    try {
-        lumen::inspect(args[2], options, std::cout);
     } catch (const std::exception& error) {
         std::cerr << "lumen: " << args[2] << ": " << error.what() << '\n';
         return 1;
