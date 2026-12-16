@@ -32,6 +32,7 @@ endif()
 
 add_library(lumen_core STATIC
     src/io/inspect.cpp
+    src/io/weight_reader.cpp
     src/models/qwen35/config.cpp
     src/models/qwen35/weights.cpp)
 target_compile_features(lumen_core PUBLIC cxx_std_20)

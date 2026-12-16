@@ -1,0 +1,29 @@
+#pragma once
+
+#include <ggufpp/file.hpp>
+
+#include <filesystem>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace lumen {
+
+// Reads a single tensor or a contiguous slice in GGUF storage order.
+// Both the starting offset and the destination size count elements, not bytes.
+class WeightReader {
+  public:
+    explicit WeightReader(const std::filesystem::path& path) : file_{ggufpp::File::open(path)} {}
+
+    [[nodiscard]] auto document() const noexcept -> const ggufpp::Document& {
+        return file_.document();
+    }
+    [[nodiscard]] auto load(std::string_view name) -> std::vector<float>;
+    void read(std::string_view name, std::uint64_t first, std::span<float> destination);
+
+  private:
+    [[nodiscard]] auto lookup(std::string_view name) const -> const ggufpp::tensor_info&;
+    ggufpp::File file_;
+};
+
+} // namespace lumen

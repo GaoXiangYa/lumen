@@ -4,7 +4,7 @@ include(GoogleTest)
 add_library(gguf_sample STATIC gguf_sample.cpp)
 target_compile_features(gguf_sample PUBLIC cxx_std_20)
 
-add_executable(lumen_tests qwen35_test.cpp)
+add_executable(lumen_tests qwen35_test.cpp weight_reader_test.cpp)
 target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(lumen_tests PRIVATE lumen_core ggufpp::ggufpp gguf_sample GTest::gtest_main)
 gtest_discover_tests(lumen_tests PROPERTIES LABELS unit)

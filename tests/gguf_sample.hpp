@@ -6,6 +6,8 @@ namespace lumen::test {
 
 enum class Sample {
     normal,
+    numeric,
+    unsupported_encoding,
     explicit_layers,
     wrong_arch,
     bad_weights,

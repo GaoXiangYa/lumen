@@ -1,6 +1,7 @@
-// A tiny, independent GGUF writer for directory tests. Tensor payloads are zeroes.
+// A tiny, independent GGUF writer for directory tests. Most payloads are zeroes.
 #include "gguf_sample.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
@@ -92,15 +93,34 @@ auto make_gguf(Sample sample) -> std::string {
             u64(directory, dim);
             bytes *= dim;
         }
-        u32(directory, bf16 ? 30 : 0);
+        u32(directory, bf16 ? (sample == Sample::unsupported_encoding ? 1 : 30) : 0);
         align(data);
         u64(directory, data.size());
         data.resize(data.size() + bytes);
     };
     tensor("token_embd.weight", {4, 3}, true);
+    if (sample == Sample::numeric || explicit_layers) {
+        // Three non-square embedding rows stored as little-endian BF16.
+        data.clear();
+        for (float value : {1.F, -2.F, 0.5F, 0.F, 0.F, 1.F, 0.F, 2.F, -1.F, 0.F, 2.F, 1.F}) {
+            const auto bits = std::bit_cast<std::uint32_t>(value);
+            data.push_back(static_cast<char>(bits >> 16));
+            data.push_back(static_cast<char>(bits >> 24));
+        }
+    }
     tensor("output_norm.weight", {4});
+    if (sample == Sample::numeric || explicit_layers) {
+        data.resize(data.size() - 4 * sizeof(float));
+        for (float value : {0.125F, -3.5F, 2.F, 1.F}) {
+            u32(data, std::bit_cast<std::uint32_t>(value));
+        }
+    }
     if (explicit_layers) {
         tensor("output.weight", {4, 3});
+        data.resize(data.size() - 12 * sizeof(float));
+        for (float value : {1.F, 0.F, 0.F, 0.F, 0.F, 0.F, 0.F, -1.F, 1.F, 2.F, 3.F, 4.F}) {
+            u32(data, std::bit_cast<std::uint32_t>(value));
+        }
     }
     for (const std::string prefix : {"blk.0.", "blk.1."}) {
         tensor(prefix + "attn_norm.weight", {4});
