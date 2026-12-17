@@ -10,7 +10,7 @@
 - M3.3 通过 [Backend 和 BackendSequence](include/lumen/backend.hpp) 分离模型与请求状态。默认实现为 CPU，另有[独立 C++ 接入示例](examples/custom-backend/main.cpp)。
 - M3.4 支持请求级采样。M3.5 支持[跨轮复用与完整重放](README.md#m35-实验观察跨轮复用)，通过 `lumen-cli --show-reuse` 观察预填充量。
 - M3.6 支持[固定历史与独立生成对照](eval/README.md)，已记录 0.8B BF16 和 F16 的独立 CPU 基线。
-- M3.7 引入 [Tensor 和 TensorView](src/core/tensor.hpp)，CPU 投影和两类注意力已使用显式形状。
+- M3.7 引入 [Tensor 和 TensorView](src/core/tensor.hpp)，CPU 投影和两类注意力已使用显式形状。支持[非连续布局与广播](README.md#非连续布局与广播)。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序
@@ -63,11 +63,13 @@ ctest --test-dir build-runtime --output-on-failure
 
 | 步骤 | 实现与验收 |
 | --- | --- |
-| M3.7.1 | [Shape](src/core/shape.hpp)、[DType](src/core/dtype.hpp) 和 [Device](src/core/device.hpp)。限制为连续 1～4 维，检查非法形状及大小溢出 |
+| M3.7.1 | [Shape](src/core/shape.hpp)、[DType](src/core/dtype.hpp) 和 [Device](src/core/device.hpp)。拥有存储的张量为连续 1～4 维，检查非法形状及大小溢出 |
 | M3.7.2 | [TensorView](src/core/tensor_view.hpp) 提供前缀切片、reshape 和只读转换。设备视图不开放主机访问 |
 | M3.7.3 | [CPU Buffer](src/core/buffer.hpp) 和 [Tensor](src/core/tensor.hpp) 使用独占所有权。通过[单元测试](tests/tensor_test.cpp)验证移动、显式复制与借用约束 |
 | M3.7.4 | 解码层投影保留矩阵行列，KV 按位置和头访问，DeltaNet 按头和矩阵行更新。保留单维 CPU 算子与现有后端接口 |
 | M3.7.5 | [零容差回归](eval/README.md#m37-重构回归)覆盖两种精度的 32 步全词表、24 层隐藏向量、生成 ID 与停止原因 |
+| M3.7.6 | [非连续视图](src/core/tensor_view.hpp) 支持偏移、带符号步长、轴重排和倒序切片。CPU 矩阵乘可直接读取转置或带填充的权重 |
+| M3.7.7 | [通用广播](src/backends/cpu/broadcast.hpp) 按末轴对齐，用零步长只读视图扩展输入。[测试](tests/broadcast_test.cpp)覆盖四维运算、非连续输入、重复行列与形状冲突 |
 
 ## 后端与模型扩展
 
