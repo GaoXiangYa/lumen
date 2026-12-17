@@ -2,6 +2,7 @@ add_library(gguf_sample STATIC gguf_sample.cpp)
 target_compile_features(gguf_sample PUBLIC cxx_std_20)
 
 add_executable(lumen_tests
+    tensor_test.cpp
     evaluation_test.cpp
     benchmark_test.cpp
     "${PROJECT_SOURCE_DIR}/bench/benchmark.cpp"
