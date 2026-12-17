@@ -33,6 +33,12 @@ template <TensorElement T, Device D = Device::cpu> class TensorView {
         requires(D == Device::cpu && std::convertible_to<std::span<U, N>, std::span<T>>)
     TensorView(std::span<U, N> storage, Shape shape, std::initializer_list<std::ptrdiff_t> strides,
                std::size_t offset = 0)
+        : TensorView(storage, shape, std::span{strides}, offset) {}
+
+    template <typename U, std::size_t N>
+        requires(D == Device::cpu && std::convertible_to<std::span<U, N>, std::span<T>>)
+    TensorView(std::span<U, N> storage, Shape shape, std::span<const std::ptrdiff_t> strides,
+               std::size_t offset = 0)
         : data_{storage.data()}, shape_{shape} {
         if (strides.size() != shape.rank()) {
             throw std::invalid_argument("expected one stride per axis");

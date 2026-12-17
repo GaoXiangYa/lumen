@@ -108,6 +108,38 @@ TEST(TensorView, ComposesPermutationSteppedSlicesAndPrefixIndexing) {
     EXPECT_TRUE(x.strided_slice(0, 1, 1).is_contiguous());
 }
 
+TEST(TensorView, MatchesEnumeratedAddressesForSmallSignedLayouts) {
+    const std::array<float, 7> storage{};
+    // Check every address independently of the constructor's extrema calculation.
+    for (std::ptrdiff_t row = -4; row <= 4; ++row) {
+        for (std::ptrdiff_t col = -3; col <= 3; ++col) {
+            const std::array strides{row, col};
+            for (std::size_t origin = 0; origin < storage.size(); ++origin) {
+                std::array<std::ptrdiff_t, 6> addresses{};
+                bool valid = true;
+                for (std::size_t i = 0; i < addresses.size(); ++i) {
+                    const auto index = static_cast<std::ptrdiff_t>(i);
+                    addresses[i] =
+                        static_cast<std::ptrdiff_t>(origin) + index / 3 * row + index % 3 * col;
+                    valid = valid && addresses[i] >= 0 && addresses[i] < std::ssize(storage);
+                }
+                const auto make_view = [&] {
+                    return TensorView<const float>{std::span{storage}, {2, 3}, strides, origin};
+                };
+                if (!valid) {
+                    EXPECT_THROW((void)make_view(), std::out_of_range);
+                    continue;
+                }
+                const auto view = make_view();
+                for (std::size_t i = 0; i < addresses.size(); ++i) {
+                    EXPECT_EQ(&view.flat(i), storage.data() + addresses[i]);
+                    EXPECT_EQ(&view.at(i / 3, i % 3), &view.flat(i));
+                }
+            }
+        }
+    }
+}
+
 TEST(TensorView, RejectsOutOfBoundsLayoutsAndInvalidTransformations) {
     std::array<float, 6> data{};
     const auto s = std::span{data};
