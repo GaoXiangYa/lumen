@@ -14,6 +14,7 @@
 - M4 支持[单卡 CUDA](README.md#单卡-cuda-推理) 逐 token 解码和分块预填充，保留默认 CPU 构建。两份半精度 0.8B 文件相对 Lumen CPU 的[全词表与逐层验证](eval/README.md#单卡-cuda-对照)均通过。
 - M5 支持[分步生成、连续批处理和 CUDA 批量解码](README.md#m5-多请求推理)，保留同步单请求和独立会话接口。
 - M6 默认启用分页和状态池，可按模型选择[前缀快照与内存预算](README.md#m6-分页缓存与前缀复用)。
+- CPU、单卡 CUDA 均可通过 `--flash-attn on|off` 切换[手写 FlashAttention](bench/flash-attention.md)，默认关闭。保留标准全注意力路径作为数值和性能对照。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序

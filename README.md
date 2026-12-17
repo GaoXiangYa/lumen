@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持[多请求调度与批量解码](#m5-多请求推理)、[分页缓存与前缀复用](#m6-分页缓存与前缀复用)，保留前四层跟踪实验。
+**已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持[手写 FlashAttention](#手写-flashattention)、[多请求调度与批量解码](#m5-多请求推理)、[分页缓存与前缀复用](#m6-分页缓存与前缀复用)，保留前四层跟踪实验。
 
 ## 直接对话
 
@@ -538,6 +538,26 @@ auto result = session.generate(prompt_ids);
 预填充块大小设为 1 可观察逐 token 路径。设置 `should_stop` 的请求会逐个处理提示词 ID，以便在每步之间检查取消。交互程序采用这条路径。基准测试的预填充和解码计时包含流同步，`peak_rss_mib` 只表示主机常驻内存，`--profile` 和多线程行并行仅供 CPU 使用。
 
 实测范围为 Qwen3.5-0.8B 的两份半精度 GGUF，参见[整模数值、显存与吞吐记录](eval/README.md#单卡-cuda-对照)。显存预算需按 FP32 权重计算。更大模型和量化文件尚未验证。
+
+## 手写 FlashAttention
+
+`--flash-attn on` 为全注意力层启用分块在线 Softmax。默认值为 `off`，可以随时用同一组输入对照标准实现。两端都使用 FP32，保留 GQA、部分 RoPE、输出门和分页 KV。DeltaNet 层的卷积和递推不变。
+
+```sh
+model=/path/to/Qwen3.5-0.8B-F16.gguf
+./build/lumen-cli "$model" --device cpu --flash-attn on
+./build-cuda/lumen-cli "$model" --device cuda --flash-attn on
+./build-cuda/lumen chat "$model" --device cuda --flash-attn off --prompt "中国的首都是哪里？" --thinking off
+```
+
+`lumen generate`、`lumen chat`、`lumen-cli`、`lumen-bench` 和 `lumen-eval` 共用这个开关。`lumen trace` 只在 CPU 上运行，把开关放在输入参数之后。C++ 接口在建模时选择模式，同一模型的所有会话和前缀快照共用该模式。
+
+```cpp
+lumen::CpuModel cpu{model_path, 1, {}, lumen::AttentionMode::flash};
+auto gpu = lumen::make_cuda_backend(model_path, 32, {}, lumen::AttentionMode::flash);
+```
+
+[CPU 实现](src/models/qwen35/full_attention.cpp)每次处理一个查询和最多 32 个键。[CUDA 实现](src/backends/cuda/attention.cu)在一个线程块内为同一头的最多 4 个查询共享 K/V 读取，融合点积、因果遮罩、在线归一化、加权求和和输出门。解码时每个请求只处理自己的一个查询。两端都省去随上下文增长的分数缓冲区，KV 缓存的大小不变。浮点归约顺序会改变，详见[计算过程、正确性对照与吞吐实测](bench/flash-attention.md)。
 
 ## M5 多请求推理
 
