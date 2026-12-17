@@ -3,6 +3,8 @@
 #include "backend.hpp"
 #include "sampler.hpp"
 
+#include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 
@@ -30,6 +32,32 @@ struct GenerationResult {
     std::size_t position;
     std::size_t reused_tokens{}; // Prompt IDs already present in this session's sequence.
 };
+
+using RequestId = std::uint64_t;
+
+struct GenerationRequest {
+    std::vector<TokenId> prompt;
+    GenerationOptions options{};
+};
+
+enum class Phase { prefill, decode };
+
+// Each scheduled request emits one event per round, even for a partial
+// prefill. A final token and its stop reason can share the same event.
+struct RequestOutput {
+    RequestId id{};
+    Phase phase{};
+    std::size_t processed{}; // Input positions consumed in this round.
+    std::size_t position{};
+    std::optional<TokenId> token;
+    std::optional<StopReason> stop_reason;
+    std::exception_ptr error;
+    [[nodiscard]] bool finished() const noexcept { return stop_reason.has_value() || error; }
+};
+
+namespace runtime {
+class Scheduler;
+}
 
 // Supply the complete prompt on every turn. Only an unchanged prefix can
 // retain both attention and recurrent state. Sessions share the loaded backend.
@@ -62,8 +90,21 @@ class Engine {
 
     Engine(const Engine&) = delete;
     auto operator=(const Engine&) -> Engine& = delete;
-    Engine(Engine&&) noexcept = default;
-    auto operator=(Engine&&) noexcept -> Engine& = default;
+    ~Engine();
+    Engine(Engine&&) noexcept;
+    auto operator=(Engine&&) noexcept -> Engine&;
+
+    // Single-threaded API. Submit and cancel between rounds, never in callbacks.
+    // The engine owns prompt IDs and copies the callbacks until completion.
+    [[nodiscard]] auto submit(std::span<const TokenId> prompt,
+                              const GenerationOptions& options = {}) -> RequestId;
+    [[nodiscard]] auto cancel(RequestId id) -> bool;
+    [[nodiscard]] auto has_pending_requests() const noexcept -> bool;
+    [[nodiscard]] auto step() -> std::vector<RequestOutput>;
+    // Runs a separate queue, returns in input order and rethrows the first
+    // execution error after draining the other requests.
+    [[nodiscard]] auto
+    generate_batch(std::span<const GenerationRequest> requests) -> std::vector<GenerationResult>;
 
     [[nodiscard]] auto backend_info() const noexcept -> const BackendInfo& { return info_; }
 
@@ -76,6 +117,7 @@ class Engine {
   private:
     std::shared_ptr<Backend> backend_;
     BackendInfo info_;
+    std::unique_ptr<runtime::Scheduler> scheduler_;
 };
 
 } // namespace lumen

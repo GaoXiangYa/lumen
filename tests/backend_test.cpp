@@ -77,6 +77,80 @@ class TestBackend final : public Backend {
 };
 
 constexpr std::array<TokenId, 2> prompt{0, 1};
+TEST(EngineQueue, OwnsInputsAndReturnsAUniqueFinalEventAfterMoving) {
+    Calls calls;
+    Engine original{std::make_unique<TestBackend>(calls)};
+    const auto a = original.submit(std::array<TokenId, 1>{0});
+    const auto b = original.submit(prompt);
+    Engine engine{std::move(original)};
+    auto events = engine.step();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].id, a);
+    EXPECT_EQ(events[0].position, 1U);
+    EXPECT_EQ(events[1].id, b);
+    EXPECT_EQ(events[1].token, 1U);
+    EXPECT_TRUE(engine.cancel(a));
+    EXPECT_FALSE(engine.cancel(a));
+    events = engine.step();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].stop_reason, StopReason::cancelled);
+    EXPECT_EQ(events[0].processed, 0U);
+    EXPECT_EQ(events[1].phase, Phase::decode);
+    EXPECT_EQ(events[1].stop_reason, StopReason::eos);
+    EXPECT_FALSE(events[1].token);
+    EXPECT_FALSE(engine.has_pending_requests());
+    EXPECT_FALSE(engine.cancel(b));
+    EXPECT_TRUE(engine.step().empty());
+    EXPECT_EQ(calls.destroyed, 2);
+}
+
+TEST(EngineQueue, BatchPreservesInputOrderSeedsAndAnUnrelatedQueue) {
+    Calls calls;
+    auto backend = std::make_unique<TestBackend>(calls);
+    backend->metadata.eos_id.reset();
+    calls.fixed_logits = {0, 0, 0};
+    Engine engine{std::move(backend)};
+    const auto pending = engine.submit(prompt);
+    std::vector<GenerationRequest> requests{{{0}}, {{1, 2}}, {{0, 1}}};
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        requests[i].options.sampling = {1, 0, 1, i};
+        requests[i].options.max_new_tokens = 6 - 3 * i;
+    }
+    const auto results = engine.generate_batch(requests);
+    ASSERT_EQ(results.size(), requests.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto expected = engine.generate(requests[i].prompt, requests[i].options);
+        EXPECT_EQ(results[i].tokens, expected.tokens);
+        EXPECT_EQ(results[i].position, expected.position);
+        EXPECT_EQ(results[i].stop_reason, expected.stop_reason);
+    }
+    EXPECT_TRUE(engine.cancel(pending));
+    EXPECT_EQ(engine.step().at(0).stop_reason, StopReason::cancelled);
+    EXPECT_TRUE(engine.generate_batch({}).empty());
+}
+
+TEST(EngineQueue, ValidationAndCallbackFailureDoNotPoisonOtherRequests) {
+    Calls calls;
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    GenerationOptions fail;
+    fail.on_token = [&](TokenId) {
+        EXPECT_THROW((void)engine.step(), std::logic_error);
+        EXPECT_THROW((void)engine.submit(prompt), std::logic_error);
+        throw std::runtime_error("bad callback");
+    };
+    EXPECT_THROW((void)engine.submit({}), std::invalid_argument);
+    const auto a = engine.submit(prompt, fail);
+    const auto b = engine.submit(prompt);
+    const auto events = engine.step();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].id, a);
+    ASSERT_TRUE(events[0].error);
+    EXPECT_THROW(std::rethrow_exception(events[0].error), std::runtime_error);
+    EXPECT_EQ(events[1].id, b);
+    EXPECT_EQ(events[1].token, 1U);
+    EXPECT_EQ(engine.step().at(0).stop_reason, StopReason::eos);
+    EXPECT_EQ(calls.created, calls.destroyed);
+}
 
 TEST(Turn, PausesAtPromptBoundariesAndOnlyFeedsBackPendingPredictions) {
     Calls calls;

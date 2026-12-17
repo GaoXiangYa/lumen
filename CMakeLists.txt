@@ -34,6 +34,7 @@ endif()
 option(LUMEN_RUNTIME_ONLY "Build only the backend-neutral generation runtime" OFF)
 add_library(lumen_runtime STATIC
     src/runtime/engine.cpp
+    src/runtime/scheduler.cpp
     src/runtime/session.cpp
     src/runtime/turn.cpp
     src/runtime/sampler.cpp)
