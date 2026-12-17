@@ -1,4 +1,5 @@
 #include "backends/cuda/attention.hpp"
+#include "cache.hpp"
 #include "decoder.hpp"
 #include <lumen/cuda_backend.hpp>
 
@@ -57,16 +58,72 @@ auto table(WeightReader& reader, const Config& c, const char* name, const Stream
     return result;
 }
 
+struct DeviceSlot {
+    struct Linear {
+        std::optional<Array> history, memory;
+    };
+    std::vector<Linear> layers;
+    Array hidden; // One vector per layer for restoring exact-boundary logits and traces.
+
+    explicit DeviceSlot(const Config& c)
+        : layers(c.layers.size()), hidden{{c.layers.size(), c.hidden}} {
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            if (c.layers[i] != qwen35::LayerKind::delta_net)
+                continue;
+            layers[i].memory.emplace(Shape{c.value_heads, c.state_dim, c.state_dim});
+            if (c.conv_kernel > 1)
+                layers[i].history.emplace(
+                    Shape{c.conv_kernel - 1, static_cast<std::size_t>(c.conv_channels())});
+        }
+    }
+};
+using DeviceCache = qwen35::CachePool<Array, DeviceSlot>;
+
+// Only the small address table grows geometrically. Existing KV pages never move.
+class PageTable {
+    struct Release {
+        void operator()(float** ptr) const noexcept { cudaFree(ptr); }
+    };
+    std::unique_ptr<float*, Release> device_;
+    std::size_t capacity_{}, size_{};
+
+  public:
+    auto data() const noexcept -> const float* const* { return device_.get(); }
+    void clear() noexcept { size_ = 0; }
+    void update(const DeviceCache::Pages& pages, const Stream& stream) {
+        if (pages.size() == size_)
+            return;
+        if (pages.size() > capacity_) {
+            const auto capacity = std::max(2 * capacity_, pages.size());
+            void* ptr = nullptr;
+            cuda::check(cudaMalloc(&ptr, capacity * sizeof(float*)), "allocate KV page table");
+            device_.reset(static_cast<float**>(ptr));
+            capacity_ = capacity;
+            size_ = 0;
+        }
+        std::vector<float*> addresses;
+        for (auto i = size_; i < pages.size(); ++i)
+            addresses.push_back(cuda::dense(pages[i]->view()));
+        cuda::check(cudaMemcpyAsync(device_.get() + size_, addresses.data(),
+                                    addresses.size() * sizeof(float*), cudaMemcpyHostToDevice,
+                                    stream.get()),
+                    "upload KV page table");
+        stream.synchronize();
+        size_ = pages.size();
+    }
+};
+
 struct Model final : Backend {
     Config config;
+    DeviceCache cache;
     std::size_t chunk;
     std::optional<TokenId> eos;
     Array embedding, output_norm;
     std::optional<Array> output;
     std::vector<Weights> layers;
 
-    Model(WeightReader& reader, const Stream& stream, std::size_t chunk_size)
-        : config{qwen35::read_config(reader.document())},
+    Model(WeightReader& reader, const Stream& stream, std::size_t chunk_size, CacheOptions limits)
+        : config{qwen35::read_config(reader.document())}, cache{config, limits},
           chunk{std::min<std::size_t>(config.max_context, chunk_size)},
           eos{qwen35::validate_model(reader.document(), config)},
           embedding{table(reader, config, "token_embd.weight", stream)},
@@ -81,29 +138,17 @@ struct Model final : Backend {
     auto info() const -> BackendInfo override {
         return {"cuda", static_cast<std::size_t>(config.vocab), config.max_context, eos};
     }
+    auto cache_stats() const -> CacheStats override { return cache.stats(); }
+    void clear_cache() override { cache.trim(); }
     auto create_sequence() -> std::unique_ptr<BackendSequence> override;
     auto decode_capacity() const noexcept -> std::size_t override { return chunk; }
     void decode_batch(std::span<const DecodeInput> rows) override;
 };
 
-struct State {
-    Array hidden;
-    std::optional<Array> history, memory, keys, values;
-
-    State(const Config& c, qwen35::LayerKind kind, std::size_t chunk) : hidden{{chunk, c.hidden}} {
-        if (kind == qwen35::LayerKind::delta_net) {
-            memory.emplace(Shape{c.value_heads, c.state_dim, c.state_dim});
-            if (c.conv_kernel > 1)
-                history.emplace(
-                    Shape{c.conv_kernel - 1, static_cast<std::size_t>(c.conv_channels())});
-        }
-    }
-};
-
 // Work buffers are shared by successive layers within a single sequence.
 class Sequence final : public BackendSequence {
   public:
-    explicit Sequence(const Model& model)
+    explicit Sequence(Model& model)
         : model_{model}, c_{model.config}, chunk_{model.chunk}, norm_{{chunk_, c_.hidden}},
           embeddings_{{chunk_, c_.hidden}}, residual_{{chunk_, c_.hidden}},
           gate_{{chunk_, c_.intermediate}}, up_{{chunk_, c_.intermediate}},
@@ -113,23 +158,16 @@ class Sequence final : public BackendSequence {
           attention_{
               {chunk_ * std::max<std::size_t>(c_.value_width(), c_.query_heads * c_.head_dim)}},
           beta_alpha_{{chunk_, 2 * c_.value_heads}}, logits_{{static_cast<std::size_t>(c_.vocab)}} {
-        states_.reserve(c_.layers.size());
-        for (auto kind : c_.layers)
-            states_.emplace_back(c_, kind, chunk_);
-        reset();
+        for (std::size_t i = 0; i < c_.layers.size(); ++i)
+            hidden_.emplace_back(Shape{chunk_, c_.hidden});
     }
 
     auto position() const -> std::size_t override { return position_; }
     void reset() override {
         position_ = 0;
-        for (auto& s : states_) {
-            if (s.memory)
-                cuda::zero(s.memory->view(), stream_);
-            if (s.history)
-                cuda::zero(s.history->view(), stream_);
-        }
-        // KV only reads [0, position]. Each new position is overwritten first.
-        stream_.synchronize();
+        table_.clear();
+        pages_.clear();
+        slot_.reset();
     }
     void step(TokenId id) override { prefill(std::span{&id, 1}); }
 
@@ -142,14 +180,14 @@ class Sequence final : public BackendSequence {
         while (!prompt.empty()) {
             const auto n = std::min(prompt.size(), chunk_);
             reserve_kv(position_ + n);
-            auto x = model_.embedding.view().slice(prompt.front()).reshape({1, c_.hidden});
+            cuda::Input x = model_.embedding.view().slice(prompt.front()).reshape({1, c_.hidden});
             if (n > 1) {
                 auto rows = embeddings_.view().strided_slice(0, 0, n);
                 for (std::size_t t = 0; t < n; ++t)
                     cuda::copy(rows.slice(t), model_.embedding.view().slice(prompt[t]), stream_);
                 x = rows;
             }
-            for (std::size_t i = 0; i < states_.size(); ++i)
+            for (std::size_t i = 0; i < hidden_.size(); ++i)
                 x = forward(i, x);
             stream_.synchronize();
             position_ += n;
@@ -161,7 +199,7 @@ class Sequence final : public BackendSequence {
     auto logits() const -> cpu::Vector override {
         if (!position_)
             throw std::logic_error("CUDA logits require a completed step");
-        cuda::rms_norm(states_.back().hidden.view().slice(last_row_), model_.output_norm.view(),
+        cuda::rms_norm(hidden_.back().view().slice(last_row_), model_.output_norm.view(),
                        norm_.view().slice(0), c_.rms_epsilon, stream_);
         const auto& head = model_.output ? *model_.output : model_.embedding;
         cuda::matvec(head.view(), norm_.view().slice(0), logits_.view(), stream_);
@@ -171,36 +209,51 @@ class Sequence final : public BackendSequence {
         if (!position_)
             throw std::logic_error("CUDA trace requires a completed step");
         std::vector<cpu::Vector> result;
-        for (const auto& s : states_)
-            result.push_back(cuda::download(s.hidden.view().slice(last_row_), stream_));
+        for (const auto& s : hidden_)
+            result.push_back(cuda::download(s.view().slice(last_row_), stream_));
         return result;
     }
 
   private:
     friend struct Model;
 
-    void reserve_kv(std::size_t required) {
-        if (required <= capacity_)
+    void ensure_slot() {
+        if (slot_)
             return;
-        const auto next = std::min<std::size_t>(
-            c_.max_context, std::max(required, capacity_ ? 2 * capacity_ : std::size_t{8}));
-        const auto grow = [&](std::optional<Array>& cache) {
-            Array replacement{{next, c_.kv_heads, c_.head_dim}};
-            if (position_) {
-                cuda::copy(replacement.view().strided_slice(0, 0, position_),
-                           cache->view().strided_slice(0, 0, position_), stream_);
-                stream_.synchronize();
-            }
-            cache.emplace(std::move(replacement));
-        };
-        for (auto& s : states_) {
-            if (s.memory)
-                continue;
-            grow(s.keys);
-            grow(s.values);
+        auto slot = model_.cache.slot(c_);
+        for (auto& layer : slot->layers) {
+            if (layer.memory)
+                cuda::zero(layer.memory->view(), stream_);
+            if (layer.history)
+                cuda::zero(layer.history->view(), stream_);
         }
-        scores_.emplace(Shape{c_.query_heads, next});
-        capacity_ = next;
+        stream_.synchronize();
+        slot_ = std::move(slot);
+    }
+
+    void reserve_kv(std::size_t required) {
+        ensure_slot();
+        model_.cache.reserve(pages_, required);
+        table_.update(pages_, stream_);
+        if (required > capacity_) {
+            const auto next = std::min<std::size_t>(
+                c_.max_context, std::max(required, capacity_ ? 2 * capacity_ : std::size_t{8}));
+            scores_.emplace(Shape{c_.query_heads, next});
+            capacity_ = next;
+        }
+    }
+
+    auto kv(std::size_t layer, std::size_t position) -> cuda::FullState {
+        const auto& layout = model_.cache.layout;
+        const auto index = layout.index[layer];
+        const auto page = pages_[position / layout.tokens]->view().slice(index);
+        const Shape shape{layout.tokens, c_.kv_heads, c_.head_dim};
+        return {page.slice(0).reshape(shape),
+                page.slice(1).reshape(shape),
+                scores_->view(),
+                table_.data(),
+                pages_.size(),
+                index};
     }
 
     void project(cuda::Input weights, cuda::Input x, cuda::Output result) {
@@ -225,8 +278,7 @@ class Sequence final : public BackendSequence {
         const auto scratch = [n](Array& a, std::size_t width) {
             return a.view().strided_slice(0, 0, n * width).reshape({n, width});
         };
-        const auto norm = rows(norm_), hidden = rows(states_[layer].hidden),
-                   residual = rows(residual_);
+        const auto norm = rows(norm_), hidden = rows(hidden_[layer]), residual = rows(residual_);
         cuda::rms_norm(x, w.attn_norm.view(), norm, c_.rms_epsilon, stream_);
         const auto attn = scratch(attention_, w.output.shape()[1]);
 
@@ -240,7 +292,7 @@ class Sequence final : public BackendSequence {
             const cuda::DeltaWeights weights{linear->kernel.view(), linear->dt_bias.view(),
                                              linear->decay_rate.view(), linear->norm.view()};
             for (std::size_t t = 0; t < n; ++t) {
-                auto& state = owner(t).states_[layer];
+                auto& state = owner(t).slot_->layers[layer];
                 cuda::DeltaState delta{std::nullopt, state.memory->view()};
                 if (state.history)
                     delta.history = state.history->view();
@@ -253,13 +305,10 @@ class Sequence final : public BackendSequence {
             project(full.qkv.view(), norm, packed);
             for (std::size_t t = 0; t < n; ++t) {
                 auto& seq = owner(t);
-                auto& state = seq.states_[layer];
-                const cuda::FullState kv{state.keys->view(), state.values->view(),
-                                         seq.scores_->view()};
                 const auto position = owners.empty() ? position_ + t : seq.position_;
-                cuda::full_attention(packed.slice(t), full.q_norm.view(), full.k_norm.view(), kv,
-                                     attn.slice(t), position, c_.rotary_dim, c_.rope_base,
-                                     c_.rms_epsilon, stream_);
+                cuda::full_attention(packed.slice(t), full.q_norm.view(), full.k_norm.view(),
+                                     seq.kv(layer, position), attn.slice(t), position,
+                                     c_.rotary_dim, c_.rope_base, c_.rms_epsilon, stream_);
             }
         }
         project(w.output.view(), attn, residual);
@@ -274,11 +323,14 @@ class Sequence final : public BackendSequence {
         return hidden;
     }
 
-    const Model& model_;
+    Model& model_;
     const Config& c_;
     std::size_t chunk_;
     Stream stream_;
-    std::vector<State> states_;
+    std::vector<Array> hidden_;
+    std::shared_ptr<DeviceSlot> slot_;
+    DeviceCache::Pages pages_;
+    PageTable table_;
     mutable Array norm_;
     Array embeddings_, residual_, gate_, up_, packed_, attention_, beta_alpha_;
     mutable Array logits_;
@@ -314,8 +366,7 @@ void Model::decode_batch(std::span<const DecodeInput> rows) {
         // Preserve each sequence's most recent hidden vector for logits and
         // layer diagnostics, even if the next batch has a different order.
         for (std::size_t row = 1; row < rows.size(); ++row)
-            cuda::copy(owners[row]->states_[layer].hidden.view().slice(0), x.slice(row),
-                       work.stream_);
+            cuda::copy(owners[row]->hidden_[layer].view().slice(0), x.slice(row), work.stream_);
     }
     work.stream_.synchronize();
     for (auto* seq : owners) {
@@ -329,13 +380,13 @@ auto Model::create_sequence() -> std::unique_ptr<BackendSequence> {
 }
 } // namespace
 
-auto make_cuda_backend(const std::filesystem::path& path,
-                       std::size_t prefill_chunk) -> std::unique_ptr<Backend> {
+auto make_cuda_backend(const std::filesystem::path& path, std::size_t prefill_chunk,
+                       CacheOptions cache) -> std::unique_ptr<Backend> {
     if (!prefill_chunk || prefill_chunk > 65535 * 16)
         throw std::invalid_argument("invalid CUDA prefill chunk size");
     WeightReader reader{path};
     cuda::Stream stream;
-    return std::make_unique<Model>(reader, stream, prefill_chunk);
+    return std::make_unique<Model>(reader, stream, prefill_chunk, cache);
 }
 
 auto cuda_layer_count(const Backend& backend) -> std::size_t {

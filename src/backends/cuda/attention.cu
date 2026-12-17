@@ -15,29 +15,38 @@ __global__ void split(const float* packed, float* q, float* k, float* v, std::si
     }
 }
 
+struct Plane {
+    const float* contiguous;
+    const float* const* pages;
+    std::size_t tokens, width, offset;
+
+    __device__ const float* row(std::size_t t) const {
+        return pages ? pages[t / tokens] + offset + (t % tokens) * width : contiguous + t * width;
+    }
+};
+
 // Assign one block to each (query head, visible position) dot product.
-__global__ void dots(const float* q, const float* keys, float* scores, std::size_t length,
-                     std::size_t group, std::size_t kv_heads, std::size_t dim) {
+__global__ void dots(const float* q, Plane keys, float* scores, std::size_t length,
+                     std::size_t group, std::size_t dim) {
     const auto head = blockIdx.x / length;
     const auto t = blockIdx.x % length;
     q += head * dim;
-    keys += (t * kv_heads + head / group) * dim;
+    const auto* key = keys.row(t) + (head / group) * dim;
     float sum = 0;
     for (std::size_t j = threadIdx.x; j < dim; j += blockDim.x)
-        sum += q[j] * keys[j];
+        sum += q[j] * key[j];
     const float dot = reduce(sum);
     if (!threadIdx.x)
         scores[blockIdx.x] = dot / sqrtf(static_cast<float>(dim));
 }
 
-__global__ void combine(const float* packed, const float* scores, const float* values, float* out,
-                        std::size_t length, std::size_t group, std::size_t kv_heads,
-                        std::size_t dim) {
+__global__ void combine(const float* packed, const float* scores, Plane values, float* out,
+                        std::size_t length, std::size_t group, std::size_t dim) {
     const std::size_t h = blockIdx.x;
     for (std::size_t j = threadIdx.x; j < dim; j += blockDim.x) {
         float sum = 0;
         for (std::size_t t = 0; t < length; ++t)
-            sum += scores[h * length + t] * values[(t * kv_heads + h / group) * dim + j];
+            sum += scores[h * length + t] * values.row(t)[(h / group) * dim + j];
         out[h * dim + j] = sum * sigmoid(packed[(2 * h + 1) * dim + j]);
     }
 }
@@ -47,7 +56,8 @@ void full_attention(Input qkv, Input q_norm, Input k_norm, FullState state, Outp
                     std::size_t position, std::size_t rotary, float base, float epsilon,
                     const Stream& stream) {
     const auto cache = state.keys.shape();
-    if (cache.rank() != 3 || cache != state.values.shape() || position >= cache[0])
+    if (cache.rank() != 3 || cache != state.values.shape() ||
+        position / cache[0] >= (state.pages ? state.page_count : 1))
         throw std::invalid_argument("invalid CUDA KV cache shape or position");
     const auto dim = cache[2], kv_heads = cache[1], heads = out.numel() / dim,
                length = position + 1;
@@ -66,21 +76,25 @@ void full_attention(Input qkv, Input q_norm, Input k_norm, FullState state, Outp
     auto* keys = dense(state.keys);
     auto* values = dense(state.values);
     auto* scratch = dense(scores);
-    split<<<blocks(qw), threads, 0, stream.get()>>>(packed, q, keys + position * kw,
-                                                    values + position * kw, dim, qw, kw);
+    const auto local = position % cache[0];
+    const auto plane = cache[0] * kw;
+    const Plane key_rows{keys, state.pages, cache[0], kw, 2 * state.layer * plane};
+    const Plane value_rows{values, state.pages, cache[0], kw, (2 * state.layer + 1) * plane};
+    split<<<blocks(qw), threads, 0, stream.get()>>>(packed, q, keys + local * kw,
+                                                    values + local * kw, dim, qw, kw);
     check(cudaGetLastError(), "split QKV");
-    auto key = state.keys.slice(position);
+    auto key = state.keys.slice(local);
     rms_norm(query, q_norm, query, epsilon, stream);
     rms_norm(key, k_norm, key, epsilon, stream);
     rope(query, rotary, position, base, stream);
     rope(key, rotary, position, base, stream);
-    dots<<<extent(heads * length), threads, 0, stream.get()>>>(q, keys, scratch, length,
-                                                               heads / kv_heads, kv_heads, dim);
+    dots<<<extent(heads * length), threads, 0, stream.get()>>>(q, key_rows, scratch, length,
+                                                               heads / kv_heads, dim);
     check(cudaGetLastError(), "attention dots");
     softmax(scores, stream);
     // All dot products have consumed Q. Reuse its storage for the gated output.
-    combine<<<extent(heads), threads, 0, stream.get()>>>(packed, scratch, values, q, length,
-                                                         heads / kv_heads, kv_heads, dim);
+    combine<<<extent(heads), threads, 0, stream.get()>>>(packed, scratch, value_rows, q, length,
+                                                         heads / kv_heads, dim);
     check(cudaGetLastError(), "attention values");
 }
 } // namespace lumen::cuda

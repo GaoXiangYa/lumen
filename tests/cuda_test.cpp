@@ -222,6 +222,30 @@ TEST_F(CudaTest, WholeModelKeepsIndependentSequencesAcrossGrowthAndReset) {
     }
 }
 
+TEST_F(CudaTest, PagedCacheReusesDeviceSlotsAndRejectsOverBudgetGrowth) {
+    SampleFile file{Sample::deep_decoder};
+    const auto sizes = CpuModel{file.path(), 1, {.page_tokens = 2}}.cache_stats();
+    auto gpu = make_cuda_backend(
+        file.path(), 8, {.page_tokens = 2, .max_bytes = sizes.slot_bytes + 2 * sizes.page_bytes});
+    auto seq = gpu->create_sequence();
+    const std::array<TokenId, 4> prompt{1, 2, 0, 1};
+    seq->prefill(prompt);
+    const auto scores = seq->logits();
+    EXPECT_EQ(gpu->cache_stats().used_pages, 2U);
+    EXPECT_THROW(seq->step(0), CacheExhausted);
+    EXPECT_EQ(seq->position(), 4U);
+    EXPECT_EQ(seq->logits(), scores);
+    seq->reset();
+    EXPECT_EQ(gpu->cache_stats().used_slots, 0U);
+    seq->prefill(prompt);
+    EXPECT_EQ(seq->logits(), scores);
+    EXPECT_EQ(gpu->cache_stats().page_reuses, 2U);
+    EXPECT_EQ(gpu->cache_stats().slot_reuses, 1U);
+    seq.reset();
+    gpu->clear_cache();
+    EXPECT_EQ(gpu->cache_stats().reserved_bytes, 0U);
+}
+
 TEST_F(CudaTest, ChunkedPromptMatchesStepsIncludingGrowthAndTail) {
     SampleFile file{Sample::deep_decoder};
     const std::vector<TokenId> ids{2, 0, 1, 0, 1, 2, 1, 1, 0, 2, 0, 1, 2};
@@ -232,7 +256,7 @@ TEST_F(CudaTest, ChunkedPromptMatchesStepsIncludingGrowthAndTail) {
     ref.step(0);
     for (const auto chunk : {1U, 3U, 8U, 32U}) {
         SCOPED_TRACE(chunk);
-        auto model = make_cuda_backend(file.path(), chunk);
+        auto model = make_cuda_backend(file.path(), chunk, {.page_tokens = 3});
         auto seq = model->create_sequence();
         seq->prefill(ids);
         EXPECT_EQ(seq->position(), ids.size());
@@ -250,7 +274,7 @@ TEST_F(CudaTest, ChunkedPromptMatchesStepsIncludingGrowthAndTail) {
 
 TEST_F(CudaTest, BatchDecodePreservesIndependentRowsAcrossReorderingAndKvGrowth) {
     SampleFile file{Sample::deep_decoder};
-    auto gpu = make_cuda_backend(file.path(), 4);
+    auto gpu = make_cuda_backend(file.path(), 4, {.page_tokens = 3});
     std::vector<std::unique_ptr<BackendSequence>> batch, reference;
     for (std::size_t i = 0; i < 4; ++i) {
         const std::vector<TokenId> ids(2 * i + 2, static_cast<TokenId>(i % 3));

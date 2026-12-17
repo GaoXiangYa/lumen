@@ -8,6 +8,10 @@ namespace lumen::cuda {
 // [capacity, kv_heads, dim]. Scores scratch needs query_heads * (position+1).
 struct FullState {
     Output keys, values, scores;
+    // keys/values address the writable page. Historical reads follow the
+    // device table, or use the contiguous reference layout when it is null.
+    const float* const* pages = nullptr;
+    std::size_t page_count{}, layer{};
 };
 void full_attention(Input qkv, Input q_norm, Input k_norm, FullState state, Output out,
                     std::size_t position, std::size_t rotary, float base, float epsilon,
