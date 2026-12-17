@@ -25,3 +25,7 @@ dialogue(thinking "/thinking on\nx\n/thinking off\nx\n" 1 "b\n" "context full"
     generation.gguf -c 4)
 dialogue(invalid "" 2 "" "positive integer" generation.gguf -n -1)
 dialogue(missing "" 1 "" "tokenizer.chat_template" tokenizer.gguf)
+dialogue(sample "x\n/clear\nx\n" 0 "!\n!\n" "token limit" generation.gguf -n 1
+    --temperature 100 --top-k 2 --top-p 1 --seed 42)
+dialogue(bad_seed "" 2 "" "invalid value for --seed" generation.gguf --seed -1)
+dialogue(conflict "" 2 "" "--greedy conflicts" generation.gguf --greedy --temperature 0.5)

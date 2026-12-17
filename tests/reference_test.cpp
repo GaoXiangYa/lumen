@@ -174,6 +174,18 @@ TEST(Qwen35Reference, FourTokenDecoderTraceAndReset) {
     }
 }
 
+TEST(Qwen35Reference, DefaultAndTopOneMatchGreedyContinuation) {
+    // Both half-precision references below agree on these five decisions.
+    const std::array<TokenId, 3> prompt{114033, 134780, 96948};
+    const std::vector<TokenId> expected{3709, 100590, 102612, 97486, 99470};
+    Engine engine{LUMEN_TEST_MODEL};
+    GenerationOptions options;
+    options.max_new_tokens = expected.size();
+    EXPECT_EQ(engine.generate(prompt, options).tokens, expected);
+    options.sampling = {0.8, 1, 0.9, 42};
+    EXPECT_EQ(engine.generate(prompt, options).tokens, expected);
+}
+
 TEST(Qwen35Reference, FullDecoderOnFixedGreedyHistory) {
     // llama.cpp CPU with each GGUF, FP32 KV, one token at a time. Keep the
     // history fixed even on a mismatch so the first divergence is observable.

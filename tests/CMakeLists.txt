@@ -64,6 +64,16 @@ cli_test(trace_full 0 "layer=7 FullAttention keys=2 values=2" trace deep.gguf --
 cli_test(trace_zero 2 "--layers requires a positive integer" trace deep.gguf --ids 0 --layers 0)
 cli_test(skip_mtp 0 "Layers: 8 (6 DeltaNet, 2 full attention);Skipped MTP blocks: 1" inspect deep.gguf)
 cli_test(generate_ids 0 "stdout=65,66\n;prompt=64;position=1 top: 65=;stop=eos position=3" generate generation.gguf --device cpu --ids 64 --max-new-tokens 4 --greedy --show-top 2)
+cli_test(sample_ids 0 "stdout=2,2,1,0\n;position=1 top: 1=6.11;stop=max_new_tokens"
+    generate numeric.gguf --ids 0 --max-new-tokens 4 --temperature 10 --top-k 2 --top-p 0.95 --seed 42 --show-top 3)
+cli_test(sample_zero 0 "stdout=65,66\n" generate generation.gguf --ids 64 --temperature 0 --top-k 0 --top-p 1 --seed 0)
+cli_test(sample_conflict 2 "--greedy conflicts" generate numeric.gguf --ids 0 --temperature 1 --greedy)
+cli_test(sample_negative 2 "temperature must" generate numeric.gguf --ids 0 --temperature -1)
+cli_test(sample_nan 2 "invalid value for --temperature" generate numeric.gguf --ids 0 --temperature nan)
+cli_test(sample_bad_k 2 "invalid value for --top-k" generate numeric.gguf --ids 0 --top-k -2)
+cli_test(sample_bad_p 2 "top-p must" generate numeric.gguf --ids 0 --top-p 0)
+cli_test(sample_bad_seed 2 "invalid value for --seed" generate numeric.gguf --ids 0 --seed 18446744073709551616)
+cli_test(sample_duplicate 2 "duplicate --seed" generate numeric.gguf --ids 0 --seed 0 --seed 1)
 cli_test(generate_context 0 "1,0,1;stop=context position=3" generate numeric.gguf --ids 0 --context 4 --show-top 1)
 cli_test(generate_limit 0 "1,0;stop=max_new_tokens position=2" generate numeric.gguf --ids 0 --max-new-tokens 2 --show-top 1)
 cli_test(generate_overflow 1 "prompt exceeds context limit" generate numeric.gguf --ids 0,1 --context 1)
@@ -92,6 +102,8 @@ if(LUMEN_CHAT)
 
     cli_test(chat 0 "stdout=bc;prompt=87,261,64;stop=eos position=5"
         chat generation.gguf --prompt x --thinking auto --show-top 1)
+    cli_test(sample_chat 0 "stdout=!;position=3 top: 65="
+        chat generation.gguf --prompt x --temperature 100 --top-k 2 --seed 42 --max-new-tokens 1 --show-top 1)
     cli_test(chat_system 0 "stdout=bc;s<|im_end|>x<|im_end|><think>a;prompt=82,261,87,261,262,64"
         chat generation.gguf --system s --prompt x --thinking on --show-prompt --show-top 1)
     cli_test(chat_preview 0 "stdout=;x<|im_end|>a"

@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已支持多轮流式对话和 CPU 性能基准。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
+**已支持多轮流式对话和 CPU 性能基准。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
 
 ## 直接对话
 
@@ -259,7 +259,7 @@ model=Qwen3.5-0.8B-BF16.gguf
 
 ### M3.3 实验：接入自己的推理后端
 
-[后端接口](include/lumen/backend.hpp)以 token ID 和完整词表的 FP32 分数为边界。外部系统可以保留自己的权重格式、设备和缓存管理，复用 Lumen 的贪心采样、长度限制、EOS、取消和流式回调。现有 `Engine{path}` 和 CLI 默认使用 CPU。
+[后端接口](include/lumen/backend.hpp)以 token ID 和完整词表的 FP32 分数为边界。外部系统可以保留自己的权重格式、设备和缓存管理，复用 Lumen 的采样策略、长度限制、EOS、取消和流式回调。现有 `Engine{path}` 和 CLI 默认使用 CPU。
 
 | 接口 | 接入要求 |
 | --- | --- |
@@ -289,6 +289,37 @@ cmake --build build-custom-backend --parallel
 ```
 
 示例使用四个 token 的转移表。输入 0 后依次生成 1、2、3，ID 3 是 EOS，因此回调只收到 1 和 2。替换示例中的模型与序列实现即可接入其他 C++ 推理系统。当前接口要求同步返回 logits，只有文本生成接口的系统无法直接接入。
+
+### M3.4 实验：观察一次随机采样
+
+`lumen generate`、`lumen chat` 和 `lumen-cli` 共用以下参数。默认温度为 0，保持贪心选择。将温度设为正数即可启用随机采样。下面用默认测试生成的微型 GGUF 比较两次续写，关闭分词器也可以运行。
+
+```sh
+./build/lumen generate build/tests/numeric.gguf --ids 0 --max-new-tokens 4 --greedy
+# 1,0,1,0
+./build/lumen generate build/tests/numeric.gguf --ids 0 --max-new-tokens 4 \
+    --temperature 10 --top-k 2 --top-p 0.95 --seed 42 --show-top 3
+# 2,2,1,0
+```
+
+第一次预测中 ID 1 的原始分数最高。第二条命令保留前两名，温度 10 让两者概率更接近，固定种子的第一次抽样选中 ID 2。`--show-top` 仍显示过滤前的三个分数。`lumen-bench` 固定使用贪心，便于比较性能。
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--temperature T` | 0 | 非负有限值。0 直接选择最高分，正数控制分布的平缓程度。`--greedy` 与正温度互斥 |
+| `--top-k K` | 0 | 取分数最高的 K 项。同分时小 ID 优先。0 或大于词表大小时保留全部 |
+| `--top-p P` | 1 | 在 Top-K 之后保留累计概率首次达到 P 的最短前缀，再归一化。范围为 `(0, 1]` |
+| `--seed N` | 未指定 | 无符号 64 位整数，0 也有效。未指定时随机采样从系统获取种子 |
+
+C++ 调用方通过 [GenerationOptions](include/lumen/engine.hpp) 配置同一组参数。每次 `generate` 都有独立的随机数状态，包括交互程序的每一轮。相同实现、输入、参数和种子可复现，后端数值差异可能改变采样结果。
+
+```cpp
+lumen::GenerationOptions options;
+options.sampling = {.temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 42};
+const auto result = engine.generate(prompt, options);
+```
+
+想单独观察候选概率，可以调用 [sampling_distribution](include/lumen/sampler.hpp)。它只计算分布，不消耗随机数。对照[手算示例](ROADMAP.md#m34-采样系统)和[单元测试](tests/sampler_test.cpp)可检查过滤顺序。
 
 ### 0.8B 半精度权重与对照测试
 
@@ -437,7 +468,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮流式 `lumen-cli`、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
 | M3.2 · CPU 性能基准（已完成） | `lumen-bench`、预热与重复测量、分阶段计时、表格和 JSON 报告 | 验证统计公式、重置与边界条件。对照两种半精度权重下单线程、多线程与普通生成的输出 ID |
 | M3.3 · 后端抽象（已完成） | 可注入的 `Backend`、独立请求序列、`lumen::runtime` 和外部 CMake 示例 | 不依赖 GGUF 即可运行自定义后端。对照默认与显式 CPU 入口，验证预填充、取消、流式回调和错误恢复 |
-| M3.4 · 采样系统（进行中） | 已分离[贪心采样](include/lumen/sampler.hpp)。接下来实现 Temperature、Top-K、Top-P、随机种子，再补充 Min-P 和重复惩罚 | 手算候选分布，检查固定种子复现和默认贪心回归 |
+| M3.4 · 采样系统（进行中） | [采样模块](include/lumen/sampler.hpp)支持贪心、Temperature、Top-K、Top-P 和随机种子。后续补充 Min-P 和重复惩罚 | 手算候选分布，检查固定种子复现和默认贪心回归 |
 | M3.5 · 会话管理 | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
 | M3.6 · 正确性评估 | 固定历史和参考版本，逐步比较不同后端与精度 | 报告误差、首个差异位置与候选 ID，验证异常可检出 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |

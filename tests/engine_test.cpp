@@ -38,6 +38,22 @@ TEST(CpuBackend, AbstractSequencesResetAndMatchDirectGeneration) {
     EXPECT_EQ(result.stop_reason, StopReason::eos);
 }
 
+TEST(Engine, SeededCpuSamplingMatchesCliFixture) {
+    const SampleFile file{Sample::numeric};
+    Engine engine{file.path()};
+    GenerationOptions options;
+    options.max_new_tokens = 4;
+    options.sampling = {10, 2, 0.95, 42};
+    const std::array<TokenId, 1> prompt{0};
+    const auto sampled = engine.generate(prompt, options);
+    EXPECT_EQ(sampled.tokens, (std::vector<TokenId>{2, 2, 1, 0}));
+    EXPECT_EQ(sampled.stop_reason, StopReason::max_new_tokens);
+    options.sampling.top_k = 1;
+    const auto top_one = engine.generate(prompt, options);
+    options.sampling = {};
+    EXPECT_EQ(top_one.tokens, engine.generate(prompt, options).tokens);
+}
+
 TEST(Engine, ProjectsOnlyLastPromptPositionAndStopsBeforeFeedingBackEos) {
     const SampleFile file{Sample::generation};
     Engine engine{file.path()};

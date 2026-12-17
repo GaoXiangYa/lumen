@@ -1,3 +1,4 @@
+#include "arguments.hpp"
 #ifdef LUMEN_CHAT
 #include <lumen/chat_template.hpp>
 #endif
@@ -9,8 +10,6 @@
 #endif
 
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -18,7 +17,6 @@
 #include <numeric>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,22 +42,11 @@ constexpr std::string_view usage =
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
     "       lumen project MODEL.gguf --hidden X,X,...\n"
     "       lumen generate MODEL.gguf --ids ID,ID,... [options]\n"
-    "  Generation: [--device cpu] [--greedy] [--max-new-tokens N] [--context N] [--show-top K]\n"
+    "  Generation: [--device cpu] [--max-new-tokens N] [--context N] [--show-top K]\n"
     "  Defaults: CPU greedy, 32 new tokens, model context. --show-top prints scores to stderr.\n";
 
-struct UsageError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-template <class T> auto parse_number(std::string_view text, const char* message) -> T {
-    T value{};
-    const auto* end = text.data() + text.size();
-    const auto [next, error] = std::from_chars(text.data(), end, value);
-    if (error != std::errc{} || next != end || !std::isfinite(value)) {
-        throw UsageError(message);
-    }
-    return value;
-}
+using lumen::cli::parse_number;
+using lumen::cli::UsageError;
 
 template <class T> auto parse_list(Args args, std::string_view flag) -> std::vector<T> {
     if (args.size() != 2 || args[0] != flag) {
@@ -214,11 +201,12 @@ void generate(const char* path, Args args, bool chat = false) {
     std::optional<std::string> prompt;
     std::optional<lumen::Tokenizer> tokenizer;
 #endif
-    bool has_input = false, device = false, greedy = false, has_limit = false;
+    lumen::cli::SamplingArgs sampling;
+    bool has_input = false, device = false, has_limit = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view flag = args[i];
-        if (flag == "--greedy" && !greedy) {
-            greedy = true;
+        if (flag == "--greedy") {
+            sampling.greedy();
             continue;
         }
 #ifdef LUMEN_CHAT
@@ -231,6 +219,9 @@ void generate(const char* path, Args args, bool chat = false) {
             throw UsageError("missing value or invalid flag: " + std::string{flag});
         }
         const std::string_view value = args[++i];
+        if (sampling.parse(flag, value)) {
+            continue;
+        }
         if (flag == "--ids" && !chat && !has_input) {
             ids = parse_list<lumen::TokenId>(args.subspan(i - 1, 2), "--ids");
             has_input = true;
@@ -267,6 +258,7 @@ void generate(const char* path, Args args, bool chat = false) {
                              std::string{flag});
         }
     }
+    options.sampling = sampling.options();
 #ifdef LUMEN_CHAT
     if (chat) {
         if (!prompt || prompt->empty()) {
@@ -351,17 +343,17 @@ void run(std::string_view command, const char* path, Args args) {
 auto main(int argc, char** argv) -> int {
     const Args args{argv, static_cast<std::size_t>(argc)};
     if ((args.size() == 2 || args.size() == 3) && args.back() == std::string_view{"--help"}) {
-        std::cout << usage;
+        std::cout << usage << lumen::cli::sampling_usage;
         return 0;
     }
     if (args.size() < 3) {
-        std::cerr << usage;
+        std::cerr << usage << lumen::cli::sampling_usage;
         return 2;
     }
     try {
         run(args[1], args[2], args.subspan(3));
     } catch (const UsageError& error) {
-        std::cerr << error.what() << '\n' << usage;
+        std::cerr << error.what() << '\n' << usage << lumen::cli::sampling_usage;
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "lumen: " << args[2] << ": " << error.what() << '\n';

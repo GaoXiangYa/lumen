@@ -1,3 +1,4 @@
+#include "arguments.hpp"
 #include "utf8_stream.hpp"
 #include <lumen/chat_template.hpp>
 #include <lumen/engine.hpp>
@@ -73,12 +74,17 @@ auto positive(std::string_view flag, std::string_view value) -> std::size_t {
 
 auto parse(int argc, char** argv) -> Config {
     Config config;
+    lumen::cli::SamplingArgs sampling;
     config.generation.max_new_tokens = 256;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
-            std::cout << usage << commands;
+            std::cout << usage << lumen::cli::sampling_usage << commands;
             std::exit(0);
+        }
+        if (flag == "--greedy") {
+            sampling.greedy();
+            continue;
         }
         if (!flag.starts_with('-') && config.model.empty()) {
             config.model = flag;
@@ -88,6 +94,9 @@ auto parse(int argc, char** argv) -> Config {
             throw std::invalid_argument("missing value or invalid option: " + std::string{flag});
         }
         const std::string_view value = argv[i];
+        if (sampling.parse(flag, value)) {
+            continue;
+        }
         if ((flag == "-m" || flag == "--model") && config.model.empty()) {
             config.model = value;
         } else if (flag == "-p" || flag == "--prompt") {
@@ -104,6 +113,7 @@ auto parse(int argc, char** argv) -> Config {
             throw std::invalid_argument("invalid option: " + std::string{flag});
         }
     }
+    config.generation.sampling = sampling.options();
     if (config.model.empty()) {
         if (const auto* path = std::getenv("LUMEN_MODEL")) {
             config.model = path;
@@ -285,7 +295,7 @@ auto main(int argc, char** argv) -> int {
     try {
         config = parse(argc, argv);
     } catch (const std::invalid_argument& error) {
-        std::cerr << "lumen-cli: " << error.what() << '\n' << usage;
+        std::cerr << "lumen-cli: " << error.what() << '\n' << usage << lumen::cli::sampling_usage;
         return 2;
     }
     try {
