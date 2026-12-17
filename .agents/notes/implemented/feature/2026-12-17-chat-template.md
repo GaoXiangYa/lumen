@@ -12,6 +12,8 @@ Status: implemented
 
 Minja 与 nlohmann/json 的版本由 Git 子模块固定。它们只在实现内部出现。`LUMEN_CHAT` 随文本功能启用，可单独关闭。模型缺少模板或模板无法解析时报告错误，普通续写不读取模板。
 
+`chat` 命令把一条用户消息和可选的系统消息交给模板，复用 `generate` 的采样与停止逻辑。只有显式给出 `--show-prompt` 才把提示词写入标准错误，避免污染管道中的回答。多轮历史由 C++ 调用方维护。
+
 ## Alternatives considered
 
 - 手写 ChatML 拼接可以减少构建依赖，但每次模型调整默认思考段、空白或多轮历史处理时都要修改引擎。
@@ -24,4 +26,4 @@ Minja 与 nlohmann/json 的版本由 Git 子模块固定。它们只在实现内
 
 ## Testing
 
-`ctest --test-dir build -R 'ChatTemplate|RendersGguf' --output-on-failure` 覆盖三态参数、上下文隔离、保留标记和失败路径。配置 `LUMEN_TEST_MODEL` 时还用 0.8B BF16 的原始模板对照 Jinja2 字节结果和 Hugging Face 的 13 个输入 ID，检查历史思考段的剔除。工具调用和多模态不在验证范围内。
+`ctest --test-dir build -R 'ChatTemplate|RendersGguf|chat' --output-on-failure` 覆盖三态参数、上下文隔离、保留标记、CLI 输出与失败路径。配置 `LUMEN_TEST_MODEL` 时还用 0.8B BF16 的原始模板对照 Jinja2 字节结果和 Hugging Face 的 13 个输入 ID，检查历史思考段的剔除。工具调用和多模态不在验证范围内。

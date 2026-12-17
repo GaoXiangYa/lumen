@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**M3 已完成。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入文本或 token ID，逐步查看候选分数并贪心续写。当前读取 BF16/F32 GGUF 权重，使用 FP32 计算。支持单请求，保留前四层跟踪实验。
+**M3.1 已完成。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。当前读取 BF16/F32 GGUF 权重，使用 FP32 计算。支持单请求，保留前四层跟踪实验。
 
 ## 构建与试用
 
@@ -155,7 +155,47 @@ int main() {
 
 从 [Engine::generate](src/runtime/engine.cpp) 可跟到 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。
 
-### M1 至 M3 对照测试
+### M3.1 实验：用模型自带的聊天模板提问
+
+`chat` 读取 GGUF 的 `tokenizer.chat_template`，先渲染消息，再走原有的分词和生成流程。仅使用可信来源的模型和模板。以下命令使用与 M3 相同的 0.8B BF16 文件。
+
+```sh
+model=Qwen3.5-0.8B-BF16.gguf
+./build/lumen chat "$model" --prompt "只回答数字：1+1等于几？" --max-new-tokens 6
+# 2
+./build/lumen chat "$model" --system "用中文简短回答。" --prompt "什么是向量？" --thinking off
+# 查看渲染文本和输入 ID，不执行前向计算
+./build/lumen chat "$model" --prompt "你好" --thinking auto --show-prompt --show-top 1 --max-new-tokens 0
+```
+
+- CLI 每次接收一条非空 `--prompt` 和可选的 `--system`。支持 `generate` 的生成参数。`--show-prompt` 将渲染后的完整对话写到标准错误，可能含敏感内容。标准输出只写模型生成的文本。
+- `--thinking auto` 是默认值，渲染时省略 `enable_thinking`。本地 0.8B 模板默认补齐空的思考段，4B 模板默认打开思考段。`on` 和 `off` 显式传入布尔值，具体行为取决于模板。该选项不改变权重格式支持范围。
+- 从 GGUF 构建的模板拒绝 system 和 user 正文中的控制标记与用户定义标记，例如 `<|im_end|>`。缺少模板或渲染失败时会报错。普通续写仍使用 `generate`。
+- [ChatTemplate](include/lumen/chat_template.hpp) 支持多轮纯文本消息。构建一次可重复渲染不同的历史。助手历史可含思考标记，应来自可信来源。当前不处理工具调用、多模态或跨请求缓存。
+
+```cpp
+#include <lumen/chat_template.hpp>
+#include <lumen/tokenizer.hpp>
+#include <array>
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    using enum lumen::ChatRole;
+    const auto chat = lumen::ChatTemplate::from_gguf(argv[1]);
+    const std::array messages{
+        lumen::ChatMessage{user, "1+1 等于几？"},
+        lumen::ChatMessage{assistant, "2"},
+        lumen::ChatMessage{user, "再加 1 呢？"},
+    };
+    const auto prompt = chat.render(messages, {.enable_thinking = false});
+    const auto ids = lumen::Tokenizer{argv[1]}.encode(prompt);
+    return ids.empty() ? 1 : 0;
+}
+```
+
+`ChatOptions::add_generation_prompt` 默认开启。需要单独渲染已有历史时可设为 `false`。使用 `ChatTemplate{source}` 直接解析 Jinja 源码时没有 GGUF 词表，调用者负责检查消息中的特殊标记。Minja 支持部分 Jinja 语法。
+
+### M1 至 M3.1 对照测试
 
 可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 需要完整的 0.8B BF16 权重。测试不会自动下载模型。
 
@@ -167,6 +207,7 @@ ctest --test-dir build-reference -L reference --output-on-failure
 ```
 
 - 分词基准使用 Hugging Face tokenizers 0.22.2 与 [Qwen 官方词表和分词配置](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/2fc06364715b967f1860aea9cf38778875588b17/tokenizer.json)。开发时另做了 1,013 条混合文本对照，ID 全部一致。仓库保留了其中的代表性输入。
+- 聊天基准使用 Jinja2 渲染 GGUF 原始模板，启用 `trim_blocks` 和 `lstrip_blocks`。用上面的官方分词器对完整文本编码，禁用额外特殊标记。核对“你好”的 13 个输入 ID、思考开关、历史思考段清理与换行。
 - 数值基准直接解码原文件中的 BF16 嵌入行和 F32 权重，用双精度累加第 0 行与第 0、1、248045 行的点积，允许 FP32 结果与基准相差 `1e-6`。开发时使用原文件的元数据、张量目录和上述抽样权重区间构造稀疏文件，只核对已取得的数值，未校验全部权重。
 - M2 使用相同版本 GGUF 的前四层全部 53 个张量和四行输入嵌入，独立用 NumPy FP64 按整段输入计算参考值。开发时逐元素比较 4 个位置的 16 份隐藏向量及其缓存，隐藏向量最大绝对误差为 `4.90e-6` 以内，缓存最大绝对误差为 `2.36e-5` 以内。该对照仅覆盖 0.8B 的前四层。
 - 仓库中的 `FourTokenDecoderTraceAndReset` 回归测试保存每个位置、每层的输出首元素、输出与缓存的范数，并校验重置后所有隐藏向量能逐元素复现。默认单元测试另外覆盖合并和拆分的投影权重、不同 K/V 头数以及请求隔离。
@@ -187,7 +228,7 @@ M3 验收使用的 GGUF 的 SHA-256 为 `0725dd436546a8e3cefd6b1841e13262c5ee32c
 | 模型 | Qwen3.5 Dense 文本主干，按 0.8B、2B、4B、9B 逐个验证，当前规划上限为 9B。暂缓视觉、视频、MoE 和多 token 预测（MTP） |
 | 输入 | 仅 GGUF。先支持单文件、小端 v3，从同一文件读取配置、权重和词表。后续按大模型样本需要支持分片 GGUF |
 | 执行 | CPU 或单张 NVIDIA GPU。每次运行选择一个后端，不做多卡、分布式或跨设备拆层 |
-| 使用方式 | 先提供离线 CLI 和小型 C++ API。先接收原始文本或 token ID，再增加聊天模板、流式输出和批量请求 |
+| 使用方式 | 离线 CLI 和小型 C++ API 支持聊天消息、原始文本和 token ID。后续增加流式输出和批量请求 |
 | 工程 | C++20、CMake、GoogleTest、CTest。CUDA 可选，CPU 构建无需 CUDA Toolkit。推理运行时不依赖 Python、PyTorch 或 llama.cpp |
 
 CPU 命令已可用，第二条 CUDA 命令是 M4 的验收目标。
@@ -203,6 +244,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ```text
 加载    GGUF → 模型配置、只读权重、分词器
+聊天    消息列表 → GGUF 聊天模板 → 提示词文本
 输入    文本 → 分词器 → 提示词 token IDs
 前向    token ID → Embedding → N 个解码层 → RMSNorm → 输出投影 → logits
 生成    logits → 采样 → 新 token → 检查停止条件 → 结束或进入下一次前向
@@ -237,6 +279,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | --- | --- |
 | `include/lumen/`、`apps/` | 对外提供模型加载、生成参数和结果。CLI 负责解析参数、展示结果与错误 |
 | `src/io/` | 用 ggufpp 读取文件，建立名称、形状和编码索引，检查权重范围并分批读入 |
+| `src/chat/` | 从 GGUF 加载模板，使用 Minja 渲染消息。公共接口不依赖第三方类型 |
 | `src/tokenizer/` | 从 GGUF 构建分词器，负责文本与 ID 转换。聊天模板和停止策略单独处理 |
 | `src/core/` | `Buffer` 拥有内存，`TensorView` 借用数据并记录形状、布局、类型和设备。只实现模型用到的操作 |
 | `src/models/qwen35/` | 将 GGUF 映射为 `ModelConfig` 和只读 `Weights`，用普通 C++ 函数表达解码层和前向流程 |
@@ -283,11 +326,12 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M1 · 文本与权重（已完成） | `tokenize`、token ID 入口、BF16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
 | M2 · 前四层（已完成） | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
 | M3 · v0.1（已完成） | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
+| M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮 C++ 消息、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先支持 F16 和 Q8_0，再按真实 Q4_K_M 文件补齐 Q4_K、Q5_K、Q6_K 等混合编码，逐步验证到 9B | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。9B 在容量足够的 CPU 或单卡环境验收 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |
 
-M3 后可独立推进 CPU 量化与 CUDA。聊天模板、流式解码、temperature、top-k 和 top-p 也可从此时逐项加入。性能优化以可复现的基线为前提，先测量，再决定是否引入算子融合、CUDA Graph 或前缀复用。
+M3 后可独立推进 CPU 量化与 CUDA。流式解码、temperature、top-k 和 top-p 也可从此时逐项加入。性能优化以可复现的基线为前提，先测量，再决定是否引入算子融合、CUDA Graph 或前缀复用。
 
 ### 对照与性能测试
 

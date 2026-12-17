@@ -1,3 +1,6 @@
+#ifdef LUMEN_CHAT
+#include <lumen/chat_template.hpp>
+#endif
 #include <lumen/cpu_model.hpp>
 #include <lumen/engine.hpp>
 #include <lumen/inspect.hpp>
@@ -16,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -30,6 +34,11 @@ constexpr std::string_view usage =
     "       lumen generate MODEL.gguf --prompt TEXT [options]\n"
     "       lumen tokenize MODEL.gguf --text TEXT [--literal]\n"
     "       lumen detokenize MODEL.gguf --ids ID,ID,...\n"
+#endif
+#ifdef LUMEN_CHAT
+    "       lumen chat MODEL.gguf --prompt TEXT [--system TEXT] [--thinking auto|on|off]\n"
+    "                  [--show-prompt] [options]\n"
+    "  Chat: auto follows the GGUF template. --show-prompt prints rendered text to stderr.\n"
 #endif
     "       lumen trace MODEL.gguf --ids ID,ID,... [--layers N]\n"
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
@@ -171,11 +180,38 @@ void print_top(std::size_t position, std::span<const float> scores, std::size_t 
     std::cerr << '\n';
 }
 
-void generate(const char* path, Args args) {
+#ifdef LUMEN_CHAT
+struct ChatArgs {
+    std::optional<std::string_view> system;
+    std::optional<std::string_view> thinking;
+    bool show_prompt = false;
+
+    auto render(const char* path, std::string_view prompt) const -> std::string {
+        lumen::ChatOptions options;
+        if (thinking && *thinking != "auto") {
+            if (*thinking != "on" && *thinking != "off") {
+                throw UsageError("--thinking expects auto, on or off");
+            }
+            options.enable_thinking = *thinking == "on";
+        }
+        std::vector<lumen::ChatMessage> messages;
+        if (system) {
+            messages.push_back({lumen::ChatRole::system, std::string{*system}});
+        }
+        messages.push_back({lumen::ChatRole::user, std::string{prompt}});
+        return lumen::ChatTemplate::from_gguf(path).render(messages, options);
+    }
+};
+#endif
+
+void generate(const char* path, Args args, bool chat = false) {
+#ifdef LUMEN_CHAT
+    ChatArgs chat_args;
+#endif
     lumen::GenerationOptions options;
     std::vector<lumen::TokenId> ids;
 #ifdef LUMEN_TOKENIZER
-    std::optional<std::string_view> prompt;
+    std::optional<std::string> prompt;
     std::optional<lumen::Tokenizer> tokenizer;
 #endif
     bool has_input = false, device = false, greedy = false, has_limit = false;
@@ -185,17 +221,29 @@ void generate(const char* path, Args args) {
             greedy = true;
             continue;
         }
+#ifdef LUMEN_CHAT
+        if (chat && flag == "--show-prompt" && !chat_args.show_prompt) {
+            chat_args.show_prompt = true;
+            continue;
+        }
+#endif
         if (i + 1 == args.size()) {
             throw UsageError("missing value or invalid flag: " + std::string{flag});
         }
         const std::string_view value = args[++i];
-        if (flag == "--ids" && !has_input) {
+        if (flag == "--ids" && !chat && !has_input) {
             ids = parse_list<lumen::TokenId>(args.subspan(i - 1, 2), "--ids");
             has_input = true;
 #ifdef LUMEN_TOKENIZER
         } else if (flag == "--prompt" && !has_input) {
             prompt = value;
             has_input = true;
+#endif
+#ifdef LUMEN_CHAT
+        } else if (chat && flag == "--system" && !chat_args.system) {
+            chat_args.system = value;
+        } else if (chat && flag == "--thinking" && !chat_args.thinking) {
+            chat_args.thinking = value;
 #endif
         } else if (flag == "--device" && !device) {
             if (value != "cpu") {
@@ -214,9 +262,25 @@ void generate(const char* path, Args args) {
                 print_top(position, scores, count);
             };
         } else {
-            throw UsageError("invalid or conflicting generate option: " + std::string{flag});
+            throw UsageError(std::string{chat ? "invalid or conflicting chat option: "
+                                              : "invalid or conflicting generate option: "} +
+                             std::string{flag});
         }
     }
+#ifdef LUMEN_CHAT
+    if (chat) {
+        if (!prompt || prompt->empty()) {
+            throw UsageError("chat requires a non-empty --prompt");
+        }
+        prompt = chat_args.render(path, *prompt);
+        if (chat_args.show_prompt) {
+            std::cerr << *prompt;
+            if (options.on_logits && !prompt->ends_with('\n')) {
+                std::cerr << '\n';
+            }
+        }
+    }
+#endif
 #ifdef LUMEN_TOKENIZER
     if (prompt) {
         tokenizer.emplace(path);
@@ -259,6 +323,10 @@ void run(std::string_view command, const char* path, Args args) {
     } else if (command == "detokenize") {
         const auto ids = parse_list<lumen::TokenId>(args, "--ids");
         std::cout << lumen::Tokenizer{path}.decode(ids);
+#endif
+#ifdef LUMEN_CHAT
+    } else if (command == "chat") {
+        generate(path, args, true);
 #endif
     } else if (command == "trace") {
         trace(path, args);

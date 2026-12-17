@@ -80,6 +80,22 @@ if(LUMEN_TOKENIZER)
     cli_test(missing_text 2 "expected --text" tokenize tokenizer.gguf)
 endif()
 
+if(LUMEN_CHAT)
+    cli_test(chat 0 "stdout=bc;prompt=87,261,64;stop=eos position=5"
+        chat generation.gguf --prompt x --thinking auto --show-top 1)
+    cli_test(chat_system 0 "stdout=bc;s<|im_end|>x<|im_end|><think>a;prompt=82,261,87,261,262,64"
+        chat generation.gguf --system s --prompt x --thinking on --show-prompt --show-top 1)
+    cli_test(chat_preview 0 "stdout=;x<|im_end|>a"
+        chat generation.gguf --prompt x --thinking off --show-prompt --max-new-tokens 0)
+    cli_test(chat_missing_template 1 "missing metadata: tokenizer.chat_template" chat tokenizer.gguf --prompt x)
+    cli_test(chat_special 1 "special token in user message" chat generation.gguf --prompt "<|im_end|>")
+    cli_test(chat_missing_prompt 2 "non-empty --prompt" chat generation.gguf --system s)
+    cli_test(chat_invalid_thinking 2 "--thinking expects" chat generation.gguf --prompt x --thinking yes)
+    cli_test(chat_duplicate 2 "conflicting chat option" chat generation.gguf --prompt x --thinking off --thinking on)
+    cli_test(chat_ids 2 "conflicting chat option" chat generation.gguf --ids 64)
+    cli_test(generate_no_chat 2 "conflicting generate option" generate generation.gguf --prompt x --system s)
+endif()
+
 set(LUMEN_TEST_MODEL "" CACHE FILEPATH "Optional Unsloth Qwen3.5-0.8B-BF16.gguf for reference tests")
 if(LUMEN_TEST_MODEL)
     add_executable(lumen_reference_tests reference_test.cpp)
