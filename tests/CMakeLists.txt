@@ -88,6 +88,10 @@ cli_test(generate_context 0 "1,0,1;stop=context position=3" generate numeric.ggu
 cli_test(generate_limit 0 "1,0;stop=max_new_tokens position=2" generate numeric.gguf --ids 0 --max-new-tokens 2 --show-top 1)
 cli_test(generate_overflow 1 "prompt exceeds context limit" generate numeric.gguf --ids 0,1 --context 1)
 if(LUMEN_CUDA)
+    cli_test(cuda_generate 0 "stdout=65,66\n;stop=eos position=3"
+        generate generation.gguf --device cuda --ids 64 --max-new-tokens 4 --show-top 2)
+    set_tests_properties(cuda_generate PROPERTIES LABELS "cli;cuda"
+        SKIP_REGULAR_EXPRESSION "no CUDA-capable device|CUDA driver version is insufficient")
     cli_test(generate_device 2 "expects cpu or cuda" generate numeric.gguf --ids 0 --device invalid)
 else()
     cli_test(generate_device 2 "only --device cpu" generate numeric.gguf --ids 0 --device cuda)

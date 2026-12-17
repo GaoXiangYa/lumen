@@ -51,6 +51,12 @@ if(LUMEN_RUNTIME_ONLY)
     return()
 endif()
 
+option(LUMEN_CUDA "Build single-GPU kernels and backend with the CUDA runtime" OFF)
+if(LUMEN_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+endif()
+
 lumen_add_ggufpp()
 add_library(lumen_core STATIC
     src/backends/cpu/ops.cpp
@@ -68,10 +74,7 @@ target_compile_features(lumen_core PUBLIC cxx_std_20)
 target_include_directories(lumen_core PUBLIC include PRIVATE src)
 target_link_libraries(lumen_core PUBLIC lumen::runtime PRIVATE ggufpp::ggufpp)
 
-option(LUMEN_CUDA "Build single-GPU kernels and backend with the CUDA runtime" OFF)
 if(LUMEN_CUDA)
-    enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
     set_target_properties(lumen_core PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON
         CUDA_EXTENSIONS OFF CUDA_RUNTIME_LIBRARY Shared)
     target_sources(lumen_core PRIVATE src/backends/cuda/runtime.cpp
