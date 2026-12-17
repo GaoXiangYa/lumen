@@ -16,30 +16,35 @@ struct LayerState {
     KvState kv;
 };
 
+// Same names and packing on both devices. The loader stages one layer at a time.
+template <class Matrix, class Vector> struct LayerWeights {
+    struct Linear {
+        Matrix qkv_gate, beta_alpha;
+        Vector kernel, dt_bias, decay_rate, norm;
+    };
+    struct Full {
+        Matrix qkv;
+        Vector q_norm, k_norm;
+    };
+    using Attention = std::variant<Linear, Full>;
+    Attention attention;
+    Vector attn_norm, post_norm;
+    Matrix output, gate, up, down;
+};
+
+using HostWeights = LayerWeights<Tensor<float>, cpu::Vector>;
+[[nodiscard]] auto load_layer(WeightReader& reader, std::size_t index,
+                              LayerKind kind) -> HostWeights;
+
 class DecoderLayer {
   public:
-    DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind);
+    DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind)
+        : weights_{load_layer(reader, index, kind)} {}
     void forward(const ModelConfig& config, cpu::Input input, LayerState& state, int threads = 1,
                  CpuProfile* profile = nullptr) const;
 
   private:
-    struct Linear {
-        Tensor<float> qkv_gate, beta_alpha;
-        cpu::Vector kernel, dt_bias, decay_rate, norm;
-    };
-    struct Full {
-        Tensor<float> qkv;
-        cpu::Vector q_norm, k_norm;
-    };
-
-    using Attention = std::variant<Linear, Full>;
-    DecoderLayer(WeightReader& reader, const std::string& prefix, LayerKind kind);
-    static auto load_attention(WeightReader& reader, const std::string& prefix,
-                               LayerKind kind) -> Attention;
-
-    Attention attention_;
-    cpu::Vector attn_norm_, post_norm_;
-    Tensor<float> output_, gate_, up_, down_;
+    HostWeights weights_;
 };
 
 } // namespace lumen::qwen35

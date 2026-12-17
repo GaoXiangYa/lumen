@@ -3,6 +3,8 @@
 #include <ggufpp/document.hpp>
 
 #include <cstdint>
+#include <lumen/token.hpp>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -48,6 +50,8 @@ struct StateBudget {
 
 [[nodiscard]] auto read_config(const ggufpp::Document& doc) -> ModelConfig;
 [[nodiscard]] auto estimate_state(const ModelConfig& config, std::uint32_t context) -> StateBudget;
+[[nodiscard]] auto validate_model(const ggufpp::Document& doc,
+                                  const ModelConfig& config) -> std::optional<TokenId>;
 void validate_weights(const ggufpp::Document& doc, const ModelConfig& config);
 [[nodiscard]] auto format_shape(std::span<const std::uint64_t> dimensions) -> std::string;
 

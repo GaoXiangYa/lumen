@@ -3,7 +3,6 @@
 #include "backends/cpu/output_projection.hpp"
 #include "backends/cpu/profile.hpp"
 #include "decoder.hpp"
-#include "io/metadata.hpp"
 #include "io/weight_reader.hpp"
 #include "model.hpp"
 
@@ -35,21 +34,7 @@ struct CpuModel::Impl {
 
     Impl(const std::filesystem::path& path, int workers)
         : threads{workers}, weights{path}, config{qwen35::read_config(weights.document())} {
-        qwen35::validate_weights(weights.document(), config);
-        constexpr auto eos_key = "tokenizer.ggml.eos_token_id";
-        if (weights.document().find_metadata(eos_key)) {
-            eos = metadata<TokenId>(weights.document(), eos_key);
-            if (*eos >= config.vocab) {
-                throw std::runtime_error("tokenizer.ggml.eos_token_id outside vocabulary");
-            }
-        }
-        const auto mtp_prefix = "blk." + std::to_string(config.layers.size()) + ".";
-        for (const auto& tensor : weights.document().tensors()) {
-            if (config.mtp_layers && tensor.name.starts_with(mtp_prefix)) {
-                continue;
-            }
-            WeightReader::check_encoding(tensor);
-        }
+        eos = qwen35::validate_model(weights.document(), config);
     }
 };
 

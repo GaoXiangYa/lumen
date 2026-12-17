@@ -45,10 +45,9 @@ auto read_rows(WeightReader& reader, std::initializer_list<std::string> names) -
     }
     return result;
 }
-} // namespace
 
-auto DecoderLayer::load_attention(WeightReader& reader, const std::string& prefix,
-                                  LayerKind kind) -> Attention {
+auto load_attention(WeightReader& reader, const std::string& prefix,
+                    LayerKind kind) -> HostWeights::Attention {
     const auto joined = [&](const std::string& fused, std::initializer_list<std::string> parts) {
         if (reader.document().find_tensor(prefix + fused)) {
             return read_rows(reader, {prefix + fused});
@@ -56,41 +55,42 @@ auto DecoderLayer::load_attention(WeightReader& reader, const std::string& prefi
         return read_rows(reader, parts);
     };
     if (kind == LayerKind::delta_net) {
-        return Linear{joined("attn_qkv_gate.weight",
-                             {prefix + "attn_qkv.weight", prefix + "attn_gate.weight"}),
-                      joined("ssm_beta_alpha.weight",
-                             {prefix + "ssm_beta.weight", prefix + "ssm_alpha.weight"}),
-                      reader.load(prefix + "ssm_conv1d.weight"),
-                      reader.load(prefix + "ssm_dt.bias"),
-                      reader.load(prefix + "ssm_a"),
-                      reader.load(prefix + "ssm_norm.weight")};
+        return HostWeights::Linear{joined("attn_qkv_gate.weight", {prefix + "attn_qkv.weight",
+                                                                   prefix + "attn_gate.weight"}),
+                                   joined("ssm_beta_alpha.weight", {prefix + "ssm_beta.weight",
+                                                                    prefix + "ssm_alpha.weight"}),
+                                   reader.load(prefix + "ssm_conv1d.weight"),
+                                   reader.load(prefix + "ssm_dt.bias"),
+                                   reader.load(prefix + "ssm_a"),
+                                   reader.load(prefix + "ssm_norm.weight")};
     }
-    return Full{joined("attn_qkv.weight", {prefix + "attn_q.weight", prefix + "attn_k.weight",
-                                           prefix + "attn_v.weight"}),
-                reader.load(prefix + "attn_q_norm.weight"),
-                reader.load(prefix + "attn_k_norm.weight")};
+    return HostWeights::Full{
+        joined("attn_qkv.weight",
+               {prefix + "attn_q.weight", prefix + "attn_k.weight", prefix + "attn_v.weight"}),
+        reader.load(prefix + "attn_q_norm.weight"), reader.load(prefix + "attn_k_norm.weight")};
 }
 
-DecoderLayer::DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind)
-    : DecoderLayer(reader, "blk." + std::to_string(index) + ".", kind) {}
+} // namespace
 
-DecoderLayer::DecoderLayer(WeightReader& reader, const std::string& prefix, LayerKind kind)
-    : attention_{load_attention(reader, prefix, kind)},
-      attn_norm_{reader.load(prefix + "attn_norm.weight")},
-      post_norm_{reader.load(prefix + "post_attention_norm.weight")},
-      output_{read_rows(reader, {prefix + (kind == LayerKind::delta_net ? "ssm_out.weight"
-                                                                        : "attn_output.weight")})},
-      gate_{read_rows(reader, {prefix + "ffn_gate.weight"})},
-      up_{read_rows(reader, {prefix + "ffn_up.weight"})},
-      down_{read_rows(reader, {prefix + "ffn_down.weight"})} {}
+auto load_layer(WeightReader& reader, std::size_t index, LayerKind kind) -> HostWeights {
+    const auto prefix = "blk." + std::to_string(index) + ".";
+    const auto* output = kind == LayerKind::delta_net ? "ssm_out.weight" : "attn_output.weight";
+    return {load_attention(reader, prefix, kind),
+            reader.load(prefix + "attn_norm.weight"),
+            reader.load(prefix + "post_attention_norm.weight"),
+            read_rows(reader, {prefix + output}),
+            read_rows(reader, {prefix + "ffn_gate.weight"}),
+            read_rows(reader, {prefix + "ffn_up.weight"}),
+            read_rows(reader, {prefix + "ffn_down.weight"})};
+}
 
 void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state, int threads,
                            CpuProfile* profile) const {
     cpu::StageTimer timer{profile};
     cpu::Vector normalized(input.begin(), input.end());
-    cpu::rms_norm(normalized, attn_norm_, c.rms_epsilon);
+    cpu::rms_norm(normalized, weights_.attn_norm, c.rms_epsilon);
     cpu::Vector attention;
-    if (const auto* linear = std::get_if<Linear>(&attention_)) {
+    if (const auto* linear = std::get_if<HostWeights::Linear>(&weights_.attention)) {
         const auto qkv_gate = cpu::matvec(linear->qkv_gate.view(), normalized, threads);
         const auto beta_alpha = cpu::matvec(linear->beta_alpha.view(), normalized, threads);
         const cpu::Input qkvz{qkv_gate}, ba{beta_alpha};
@@ -102,7 +102,7 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
                               state.delta);
         timer.lap(&CpuProfile::delta_net);
     } else {
-        const auto& full = std::get<Full>(attention_);
+        const auto& full = std::get<HostWeights::Full>(weights_.attention);
         const auto projected = cpu::matvec(full.qkv.view(), normalized, threads);
         const cpu::Input qkv{projected};
         const auto qg_width = 2 * c.query_heads * c.head_dim;
@@ -115,14 +115,14 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
     }
 
     // Keep the residual stream unnormalized across each sublayer.
-    auto residual = cpu::matvec(output_.view(), attention, threads);
+    auto residual = cpu::matvec(weights_.output.view(), attention, threads);
     cpu::add(residual, input);
     timer.lap(&CpuProfile::attention_projections);
     normalized = residual;
-    cpu::rms_norm(normalized, post_norm_, c.rms_epsilon);
-    auto gate = cpu::matvec(gate_.view(), normalized, threads);
-    cpu::swiglu(gate, cpu::matvec(up_.view(), normalized, threads));
-    state.hidden = cpu::matvec(down_.view(), gate, threads);
+    cpu::rms_norm(normalized, weights_.post_norm, c.rms_epsilon);
+    auto gate = cpu::matvec(weights_.gate.view(), normalized, threads);
+    cpu::swiglu(gate, cpu::matvec(weights_.up.view(), normalized, threads));
+    state.hidden = cpu::matvec(weights_.down.view(), gate, threads);
     cpu::add(state.hidden, residual);
     timer.lap(&CpuProfile::ffn);
 }

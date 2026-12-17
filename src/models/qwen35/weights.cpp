@@ -1,3 +1,5 @@
+#include "io/metadata.hpp"
+#include "io/weight_reader.hpp"
 #include "model.hpp"
 
 #include <algorithm>
@@ -86,4 +88,24 @@ void validate_weights(const ggufpp::Document& doc, const ModelConfig& c) {
     }
 }
 
+auto validate_model(const ggufpp::Document& doc,
+                    const ModelConfig& config) -> std::optional<TokenId> {
+    validate_weights(doc, config);
+    std::optional<TokenId> eos;
+    constexpr auto eos_key = "tokenizer.ggml.eos_token_id";
+    if (doc.find_metadata(eos_key)) {
+        eos = metadata<TokenId>(doc, eos_key);
+        if (*eos >= config.vocab) {
+            throw std::runtime_error("tokenizer.ggml.eos_token_id outside vocabulary");
+        }
+    }
+    const auto mtp_prefix = "blk." + std::to_string(config.layers.size()) + ".";
+    for (const auto& tensor : doc.tensors()) {
+        if (config.mtp_layers && tensor.name.starts_with(mtp_prefix)) {
+            continue;
+        }
+        WeightReader::check_encoding(tensor);
+    }
+    return eos;
+}
 } // namespace lumen::qwen35
