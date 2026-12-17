@@ -8,6 +8,9 @@
 #include <utility>
 
 namespace lumen {
+namespace cuda {
+struct DeviceAccess;
+}
 
 // A view borrows storage. data_ points to logical index [0, ... , 0], which
 // need not be the lowest address when an axis runs backwards.
@@ -204,6 +207,7 @@ template <TensorElement T, Device D = Device::cpu> class TensorView {
 
   private:
     template <TensorElement, Device> friend class TensorView;
+    friend struct cuda::DeviceAccess;
     TensorView(T* data, Shape shape, Strides strides)
         : data_{data}, shape_{shape}, strides_{strides} {}
 

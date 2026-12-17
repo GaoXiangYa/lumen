@@ -1,15 +1,13 @@
 #pragma once
 
-#include "device.hpp"
-#include "dtype.hpp"
+#include "tensor_view.hpp"
 
 #include <span>
 #include <vector>
 
 namespace lumen {
 
-// Each device owns and releases its own storage. CUDA storage will need
-// a separate specialization; it must never fall back to host allocation.
+// Each device specializes allocation and the construction of borrowed views.
 template <TensorElement T, Device D = Device::cpu>
     requires(!std::is_const_v<T>)
 class Buffer;
@@ -22,6 +20,9 @@ template <TensorElement T> class Buffer<T, Device::cpu> {
     Buffer(Buffer&&) noexcept = default;
     auto operator=(Buffer&&) noexcept -> Buffer& = default;
 
+    [[nodiscard]] auto view(Shape shape) & -> TensorView<T> { return {span(), shape}; }
+    [[nodiscard]] auto view(Shape shape) const& -> TensorView<const T> { return {span(), shape}; }
+    auto view(Shape) const&& -> TensorView<const T> = delete;
     [[nodiscard]] auto span() & noexcept -> std::span<T> { return storage_; }
     [[nodiscard]] auto span() const& noexcept -> std::span<const T> { return storage_; }
     auto span() const&& -> std::span<const T> = delete;

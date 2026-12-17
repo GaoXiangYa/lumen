@@ -20,8 +20,8 @@ class Tensor {
 
     [[nodiscard]] auto shape() const noexcept -> Shape { return shape_; }
     [[nodiscard]] auto numel() const noexcept -> std::size_t { return shape_.numel(); }
-    [[nodiscard]] auto view() & -> TensorView<T, D> { return {buffer_.span(), shape_}; }
-    [[nodiscard]] auto view() const& -> TensorView<const T, D> { return {buffer_.span(), shape_}; }
+    [[nodiscard]] auto view() & -> TensorView<T, D> { return buffer_.view(shape_); }
+    [[nodiscard]] auto view() const& -> TensorView<const T, D> { return buffer_.view(shape_); }
     auto view() const&& -> TensorView<const T, D> = delete;
 
   private:
