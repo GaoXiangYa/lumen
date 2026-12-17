@@ -21,6 +21,14 @@ TEST(CpuOps, ProjectsNonSquareRowsAndAddsResidual) {
                  std::invalid_argument);
 }
 
+TEST(CpuOps, ProjectsTransposedReversedAndPaddedWeights) {
+    const Vector data{1, 2, 3, 99, 4, 5, 6, 99};
+    const Matrix matrix{std::span{data}, {2, 3}, {4, 1}};
+    EXPECT_EQ(matvec(matrix, Vector{2, 0, -1}), (Vector{-1, 2}));
+    EXPECT_EQ(matvec(matrix.transpose(0, 1), Vector{1, 2}, 2), (Vector{9, 12, 15}));
+    EXPECT_EQ(matvec(matrix.strided_slice(1, 2, 3, -1), Vector{2, 0, -1}), (Vector{5, 8}));
+}
+
 TEST(CpuOps, RmsUsesMeanWhileL2UsesSum) {
     Vector x{3, 4};
     l2_norm(x, 1e-6F);

@@ -43,4 +43,18 @@ template <TensorElement T> [[nodiscard]] auto clone(const Tensor<T>& source) -> 
     copy(result, source);
     return result;
 }
+// Materialize a view in logical order when a downstream operation needs a span.
+template <TensorElement T>
+[[nodiscard]] auto contiguous(TensorView<T> source) -> Tensor<std::remove_const_t<T>> {
+    Tensor<std::remove_const_t<T>> result{source.shape()};
+    auto output = result.view().span();
+    if (source.is_contiguous()) {
+        std::ranges::copy(source.span(), output.begin());
+    } else {
+        for (std::size_t i = 0; i < output.size(); ++i) {
+            output[i] = source.flat(i);
+        }
+    }
+    return result;
+}
 } // namespace lumen

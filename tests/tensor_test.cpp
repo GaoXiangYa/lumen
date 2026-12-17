@@ -73,6 +73,67 @@ TEST(TensorView, ChecksShapeAndEachIndexBeforeTakingASlice) {
     EXPECT_THROW((void)kv.slice(0, 0, 0), std::out_of_range);
 }
 
+TEST(TensorView, ChecksSignedStridesAndBorrowsPaddedRows) {
+    std::array<float, 10> data{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const TensorView<float> rows{std::span{data}, {2, 3}, {5, -1}, 3};
+    EXPECT_FALSE(rows.is_contiguous());
+    EXPECT_EQ(rows.stride(1), -1);
+    EXPECT_EQ(rows.at(1, 0), 8);
+    EXPECT_EQ(rows.slice(0).at(2), 1);
+    rows.at(1, 2) = 27;
+    EXPECT_EQ(data[6], 27);
+    const TensorView<const float> read = rows;
+    EXPECT_EQ(read.flat(5), 27);
+    EXPECT_THROW((void)read.span(), std::invalid_argument);
+    EXPECT_THROW((void)read.reshape({6}), std::invalid_argument);
+    const auto copy = contiguous(read);
+    EXPECT_TRUE(std::ranges::equal(copy.view().span(), std::array{3, 2, 1, 8, 7, 27}));
+    EXPECT_NE(copy.view().span().data(), &rows.at(0, 0));
+    const TensorView<float> singleton{std::span{data}, {2, 1, 3}, {3, -100, 1}, 1};
+    EXPECT_TRUE(singleton.is_contiguous());
+    EXPECT_EQ(singleton.span().data(), data.data() + 1);
+}
+
+TEST(TensorView, ComposesPermutationSteppedSlicesAndPrefixIndexing) {
+    std::array<std::int32_t, 24> data{};
+    const TensorView<std::int32_t> x{std::span{data}, {2, 3, 4}};
+    const auto y = x.permute({2, 0, 1}).strided_slice(0, 3, 2, -2).transpose(1, 2);
+    EXPECT_EQ(y.shape(), (Shape{2, 3, 2}));
+    EXPECT_EQ(y.stride(0), -2);
+    EXPECT_EQ(&y.slice(1, 2).at(1), &x.at(1, 2, 1));
+    EXPECT_EQ(&y.flat(6), &x.at(0, 0, 1));
+    const auto columns = x.strided_slice(2, 0, 2, 2);
+    EXPECT_EQ(&columns.at(1, 2, 1), &x.at(1, 2, 2));
+    EXPECT_TRUE(x.transpose(0, 2).transpose(2, 0).is_contiguous());
+    EXPECT_TRUE(x.strided_slice(0, 1, 1).is_contiguous());
+}
+
+TEST(TensorView, RejectsOutOfBoundsLayoutsAndInvalidTransformations) {
+    std::array<float, 6> data{};
+    const auto s = std::span{data};
+    const TensorView<float> x{s, {2, 3}};
+    constexpr auto min = std::numeric_limits<std::ptrdiff_t>::min();
+    constexpr auto max = std::numeric_limits<std::ptrdiff_t>::max();
+    EXPECT_THROW((void)(TensorView<float>{s, {2, 3}, {1}}), std::invalid_argument);
+    EXPECT_THROW((void)(TensorView<float>{s, {2, 3}, {3, 1}, 1}), std::out_of_range);
+    EXPECT_THROW((void)(TensorView<float>{s, {2, 3}, {-3, -1}, 4}), std::out_of_range);
+    EXPECT_THROW((void)(TensorView<float>{s, {1}, {1}, 6}), std::out_of_range);
+    EXPECT_THROW((void)(TensorView<float>{s, {2}, {min}}), std::out_of_range);
+    EXPECT_THROW((void)(TensorView<float>{s, {3}, {max}}), std::out_of_range);
+    EXPECT_THROW((void)(TensorView<float>{s, {2}, {0}}), std::invalid_argument);
+    EXPECT_THROW((void)x.permute({1, 1}), std::invalid_argument);
+    EXPECT_THROW((void)x.permute({1}), std::invalid_argument);
+    EXPECT_THROW((void)x.transpose(0, 2), std::out_of_range);
+    EXPECT_THROW((void)x.strided_slice(1, 2, 2), std::out_of_range);
+    EXPECT_THROW((void)x.strided_slice(1, 0, 2, -1), std::out_of_range);
+    EXPECT_THROW((void)x.strided_slice(1, 1, 2, min), std::out_of_range);
+    EXPECT_THROW((void)x.strided_slice(1, 1, 2, 0), std::invalid_argument);
+    EXPECT_THROW((void)x.at(0, 3), std::out_of_range);
+    EXPECT_THROW((void)x.at(0), std::invalid_argument);
+    EXPECT_THROW((void)x.flat(6), std::out_of_range);
+    EXPECT_THROW((void)x.stride(2), std::out_of_range);
+}
+
 template <typename T>
 concept BorrowsTemporary = requires { T{Shape{1}}.view(); };
 

@@ -11,8 +11,7 @@
 
 namespace lumen {
 
-// Dense row-major layout. The final axis is contiguous, so a leading
-// slice always denotes one contiguous region of the same allocation.
+// Logical dimensions are independent of a view’s physical strides.
 class Shape {
   public:
     static constexpr std::size_t max_rank = 4;
@@ -32,6 +31,7 @@ class Shape {
         }
     }
 
+    [[nodiscard]] auto dimensions() const noexcept { return dims_; }
     [[nodiscard]] auto rank() const noexcept -> std::size_t { return rank_; }
     [[nodiscard]] auto numel() const noexcept -> std::size_t { return numel_; }
     template <TensorElement T> [[nodiscard]] auto bytes() const -> std::size_t {

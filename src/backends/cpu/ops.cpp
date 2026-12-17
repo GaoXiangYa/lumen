@@ -24,8 +24,16 @@ void matvec_into(Matrix weights, Input input, std::span<float> output, int threa
         throw std::invalid_argument("expected matrix shape [output length, input length]");
     }
     const auto dot = [&](std::size_t i) {
-        const auto row = weights.slice(i).span();
-        output[i] = std::inner_product(input.begin(), input.end(), row.begin(), 0.0F);
+        const auto row = weights.slice(i);
+        if (row.is_contiguous()) {
+            output[i] = std::inner_product(input.begin(), input.end(), row.span().begin(), 0.0F);
+            return;
+        }
+        float sum = 0;
+        for (std::size_t j = 0; j < input.size(); ++j) {
+            sum += input[j] * row.at(j);
+        }
+        output[i] = sum;
     };
     // Parallelize independent rows, keeping the reduction order within each row.
 #ifdef _OPENMP
