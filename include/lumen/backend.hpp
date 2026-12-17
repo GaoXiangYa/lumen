@@ -20,6 +20,10 @@ struct BackendInfo {
     std::optional<TokenId> eos_id;
 };
 
+namespace runtime {
+class Turn;
+}
+
 // A session owns its sequence. Backend calls are synchronous and may throw.
 // After an error the engine discards the sequence.
 class BackendSequence {
@@ -39,6 +43,15 @@ class BackendSequence {
     [[nodiscard]] virtual auto position() const -> std::size_t = 0;
     // Restore the same state as a fresh sequence, including all recurrent caches.
     virtual void reset() = 0;
+
+  private:
+    // Only the runtime can associate a verified token history with a snapshot.
+    friend class runtime::Turn;
+    virtual auto checkpoint_interval() const noexcept -> std::size_t { return 0; }
+    virtual auto restore_prefix(std::span<const TokenId>) -> std::size_t { return 0; }
+    virtual void save_prefix(std::span<const TokenId>) {}
+    // Reserve before merging rows so a resource failure affects only its owner.
+    virtual void prepare_decode() {}
 };
 
 struct DecodeInput {

@@ -139,7 +139,7 @@ struct Model final : Backend {
         return {"cuda", static_cast<std::size_t>(config.vocab), config.max_context, eos};
     }
     auto cache_stats() const -> CacheStats override { return cache.stats(); }
-    void clear_cache() override { cache.trim(); }
+    void clear_cache() override { cache.clear(); }
     auto create_sequence() -> std::unique_ptr<BackendSequence> override;
     auto decode_capacity() const noexcept -> std::size_t override { return chunk; }
     void decode_batch(std::span<const DecodeInput> rows) override;
@@ -216,6 +216,45 @@ class Sequence final : public BackendSequence {
 
   private:
     friend struct Model;
+
+    void prepare_decode() override { reserve_kv(position_ + 1); }
+
+    auto checkpoint_interval() const noexcept -> std::size_t override {
+        return model_.cache.options.max_prefixes ? model_.cache.layout.tokens : 0;
+    }
+
+    void copy_delta(DeviceSlot& target, const DeviceSlot& source) {
+        for (std::size_t i = 0; i < source.layers.size(); ++i) {
+            const auto& src = source.layers[i];
+            auto& dst = target.layers[i];
+            if (src.memory)
+                cuda::copy(dst.memory->view(), src.memory->view(), stream_);
+            if (src.history)
+                cuda::copy(dst.history->view(), src.history->view(), stream_);
+        }
+    }
+
+    void save_prefix(std::span<const TokenId> ids) override {
+        model_.cache.checkpoint(c_, ids, pages_, [&](DeviceSlot& snapshot) {
+            copy_delta(snapshot, *slot_);
+            for (std::size_t i = 0; i < hidden_.size(); ++i)
+                cuda::copy(snapshot.hidden.view().slice(i), hidden_[i].view().slice(last_row_),
+                           stream_);
+            stream_.synchronize();
+        });
+    }
+
+    auto restore_prefix(std::span<const TokenId> prompt) -> std::size_t override {
+        ensure_slot();
+        position_ = model_.cache.restore(prompt, pages_, [&](const DeviceSlot& snapshot) {
+            copy_delta(*slot_, snapshot);
+            for (std::size_t i = 0; i < hidden_.size(); ++i)
+                cuda::copy(hidden_[i].view().slice(0), snapshot.hidden.view().slice(i), stream_);
+            stream_.synchronize();
+        });
+        last_row_ = 0;
+        return position_;
+    }
 
     void ensure_slot() {
         if (slot_)

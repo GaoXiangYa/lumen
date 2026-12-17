@@ -30,7 +30,7 @@ struct GenerationResult {
     std::vector<TokenId> tokens; // Continuation only, excluding EOS.
     StopReason stop_reason;
     std::size_t position;
-    std::size_t reused_tokens{}; // Prompt IDs already present in this session's sequence.
+    std::size_t reused_tokens{}; // Reused from this session or a shared checkpoint.
 };
 
 using RequestId = std::uint64_t;
@@ -56,6 +56,7 @@ struct RequestOutput {
     Phase phase{};
     std::size_t processed{}; // Input positions consumed in this round.
     std::size_t position{};
+    std::size_t reused_tokens{};     // Total prompt positions restored for this request.
     std::size_t decode_batch_size{}; // Zero for prefill or no forward pass.
     std::optional<TokenId> token;
     std::optional<StopReason> stop_reason;
@@ -115,6 +116,9 @@ class Engine {
     generate_batch(std::span<const GenerationRequest> requests) -> std::vector<GenerationResult>;
 
     [[nodiscard]] auto backend_info() const noexcept -> const BackendInfo& { return info_; }
+
+    [[nodiscard]] auto cache_stats() const -> CacheStats { return backend_->cache_stats(); }
+    void clear_cache();
 
     [[nodiscard]] auto max_context() const -> std::size_t { return info_.max_context; }
     [[nodiscard]] auto start_session() const -> Session;

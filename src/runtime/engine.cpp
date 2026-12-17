@@ -50,6 +50,7 @@ auto Engine::generate_batch(std::span<const GenerationRequest> requests)
             if (event.token)
                 result.tokens.push_back(*event.token);
             result.position = event.position;
+            result.reused_tokens = event.reused_tokens;
             if (event.stop_reason)
                 result.stop_reason = *event.stop_reason;
             if (event.error && !failure)
@@ -59,6 +60,11 @@ auto Engine::generate_batch(std::span<const GenerationRequest> requests)
     if (failure)
         std::rethrow_exception(failure);
     return results;
+}
+
+void Engine::clear_cache() {
+    const runtime::Scheduler::Drive drive{*scheduler_};
+    backend_->clear_cache();
 }
 
 auto Engine::start_session() const -> Session { return Session{backend_, info_}; }

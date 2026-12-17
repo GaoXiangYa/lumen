@@ -84,7 +84,7 @@ auto CpuModel::create_sequence() -> std::unique_ptr<BackendSequence> {
 }
 
 auto CpuModel::cache_stats() const -> CacheStats { return impl_->cache.stats(); }
-void CpuModel::clear_cache() { impl_->cache.trim(); }
+void CpuModel::clear_cache() { impl_->cache.clear(); }
 
 auto CpuModel::hidden_size() const -> std::size_t { return impl_->config.hidden; }
 auto CpuModel::vocab_size() const -> std::size_t { return impl_->config.vocab; }
@@ -160,12 +160,11 @@ struct CpuSequence::Impl {
         return {pages, layout.tokens, layout.index[layer], position};
     }
 
-    void reserve() {
+    void ensure_slot() {
         if (!slot) {
             slot = model->cache.slot(model->config);
             slot->clear();
         }
-        model->cache.reserve(pages, position + 1);
     }
 };
 
@@ -177,6 +176,25 @@ auto CpuSequence::operator=(CpuSequence&&) noexcept -> CpuSequence& = default;
 
 auto CpuSequence::position() const -> std::size_t { return impl_->position; }
 auto CpuSequence::layer_count() const -> std::size_t { return impl_->traces.size(); }
+
+auto CpuSequence::checkpoint_interval() const noexcept -> std::size_t {
+    const auto& cache = impl_->model->cache;
+    if (!cache.options.max_prefixes || layer_count() != impl_->model->config.layers.size())
+        return 0;
+    return cache.layout.tokens;
+}
+
+auto CpuSequence::restore_prefix(std::span<const TokenId> prompt) -> std::size_t {
+    impl_->ensure_slot();
+    impl_->position = impl_->model->cache.restore(
+        prompt, impl_->pages, [&](const CpuSlot& snapshot) { *impl_->slot = snapshot; });
+    return position();
+}
+
+void CpuSequence::save_prefix(std::span<const TokenId> ids) {
+    impl_->model->cache.checkpoint(impl_->model->config, ids, impl_->pages,
+                                   [&](CpuSlot& snapshot) { snapshot = *impl_->slot; });
+}
 
 auto CpuSequence::layer(std::size_t index) const -> LayerTrace {
     auto& trace = impl_->traces.at(index);
@@ -215,7 +233,8 @@ void CpuSequence::step(TokenId id, CpuProfile* profile) {
     cpu::Vector embedding(model.config.hidden);
     model.read_embedding(id, embedding);
     timer.lap(&CpuProfile::embedding);
-    impl_->reserve();
+    impl_->ensure_slot();
+    model.cache.reserve(impl_->pages, position() + 1);
     cpu::Input input = embedding;
     try {
         for (std::size_t i = 0; i < layer_count(); ++i) {

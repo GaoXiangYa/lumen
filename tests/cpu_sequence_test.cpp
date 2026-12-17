@@ -1,6 +1,7 @@
 #include <lumen/cpu_model.hpp>
 #include <lumen/engine.hpp>
 
+#include "cache_checks.hpp"
 #include "sample_file.hpp"
 
 #include <algorithm>
@@ -35,6 +36,62 @@ class TraceBackend final : public Backend {
   private:
     CpuModel& model_;
 };
+
+TEST(CpuSequence, EvictsLeastRecentlyUsedPrefixAndIgnoresIncompleteTails) {
+    SampleFile file{Sample::deep_decoder};
+    Engine engine{std::make_unique<CpuModel>(file.path(), 1,
+                                             CacheOptions{.page_tokens = 2, .max_prefixes = 2})};
+    GenerationOptions one;
+    one.max_new_tokens = 1;
+    const std::vector<TokenId> a{0, 1}, b{1, 2}, c{0, 2};
+    (void)engine.generate(a, one);
+    (void)engine.generate(b, one);
+    EXPECT_EQ(engine.generate(a, one).reused_tokens, 2U);
+    (void)engine.generate(c, one);
+    EXPECT_EQ(engine.cache_stats().evictions, 1U);
+    EXPECT_EQ(engine.generate(a, one).reused_tokens, 2U);
+    EXPECT_EQ(engine.generate(b, one).reused_tokens, 0U);
+    EXPECT_EQ(engine.generate(std::array<TokenId, 1>{0}, one).reused_tokens, 0U);
+}
+
+TEST(CpuSequence, PressureEvictsSnapshotsBeforeFailingLiveRequests) {
+    SampleFile file{Sample::deep_decoder};
+    const auto layout = CpuModel{file.path(), 1, {.page_tokens = 2}}.cache_stats();
+    for (std::size_t slots : {1U, 2U}) {
+        const auto limit = layout.slot_bytes * slots + layout.page_bytes * 2;
+        Engine engine{std::make_unique<CpuModel>(file.path(), 1, CacheOptions{2, limit, 4})};
+        GenerationOptions one;
+        one.max_new_tokens = 1;
+        const std::array<TokenId, 4> prompt{0, 1, 2, 1};
+        const auto first = engine.generate(prompt, one);
+        EXPECT_EQ(engine.generate(prompt, one).tokens, first.tokens);
+        EXPECT_LE(engine.cache_stats().peak_bytes, limit);
+        if (slots == 1)
+            EXPECT_EQ(engine.cache_stats().prefixes, 0U);
+        else
+            EXPECT_GT(engine.cache_stats().evictions, 0U);
+    }
+}
+
+TEST(CpuSequence, PrefixForksMatchColdLogits) {
+    SampleFile file{Sample::deep_decoder};
+    const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};
+    check_prefixes(std::make_unique<CpuModel>(file.path(), 1, cache));
+}
+
+TEST(CpuSequence, PrefixCancellationKeepsSharedPagesAlive) {
+    SampleFile file{Sample::deep_decoder};
+    const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};
+    check_shared_lifetime(std::make_unique<CpuModel>(file.path(), 1, cache));
+}
+
+TEST(CpuSequence, CacheExhaustionIsLocalToTheAffectedRow) {
+    SampleFile file{Sample::deep_decoder};
+    const auto layout = CpuModel{file.path(), 1, {.page_tokens = 2}}.cache_stats();
+    const CacheOptions cache{.page_tokens = 2,
+                             .max_bytes = layout.slot_bytes * 2 + layout.page_bytes * 3};
+    check_budget_isolation(std::make_unique<CpuModel>(file.path(), 1, cache));
+}
 
 TEST(CpuSequence, PagedKvMatchesSinglePageAndRecyclesSlotsAfterReset) {
     const SampleFile file{Sample::deep_decoder};

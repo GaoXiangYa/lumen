@@ -84,6 +84,9 @@ class CpuSequence final : public BackendSequence {
 
   private:
     friend class CpuModel;
+    auto checkpoint_interval() const noexcept -> std::size_t override;
+    auto restore_prefix(std::span<const TokenId> prompt) -> std::size_t override;
+    void save_prefix(std::span<const TokenId> ids) override;
     CpuSequence(std::shared_ptr<CpuModel::Impl> model, std::size_t count);
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -48,6 +48,7 @@ bool Scheduler::cancel(RequestId id) {
         event.id = id;
         event.phase = it->turn.decoding() ? Phase::decode : Phase::prefill;
         event.position = it->turn.result.position;
+        event.reused_tokens = it->turn.result.reused_tokens;
         event.stop_reason = StopReason::cancelled;
         queue->erase(it); // Release the slot now, deliver the event next round.
         return true;
@@ -144,7 +145,8 @@ auto Scheduler::step() -> std::vector<RequestOutput> {
     for (std::size_t i = 0; i < count; ++i) {
         auto& out = events[offset + i];
         auto& turn = active_.front().turn;
-        out.processed = turn.result.position - out.position;
+        out.reused_tokens = turn.result.reused_tokens;
+        out.processed = turn.result.position - std::max(out.position, out.reused_tokens);
         out.position = turn.result.position;
         if (!out.error) {
             if (turn.done())

@@ -5,6 +5,7 @@
 #include <lumen/cache.hpp>
 
 #include <algorithm>
+#include <list>
 #include <memory>
 #include <utility>
 
@@ -109,9 +110,64 @@ template <class Page, class Slot> class CachePool {
         }
     }
 
+    // Only complete pages are published. Appending to a restored sequence
+    // always starts a new page, so readers never share a writable tail.
+    template <class Save>
+    void checkpoint(const ModelConfig& c, std::span<const TokenId> ids, const Pages& pages,
+                    Save save) {
+        if (!options.max_prefixes)
+            return;
+        if (ids.empty() || ids.size() % layout.tokens ||
+            (layout.full && pages.size() != ids.size() / layout.tokens))
+            throw std::logic_error("invalid prefix checkpoint boundary");
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (std::ranges::equal(it->ids, ids)) {
+                entries_.splice(entries_.begin(), entries_, it);
+                return;
+            }
+        }
+        if (entries_.size() == options.max_prefixes)
+            evict();
+        std::shared_ptr<Slot> snapshot;
+        try {
+            snapshot = slot(c);
+        } catch (const CacheExhausted&) {
+            // Live requests have priority over this optional optimization.
+            return;
+        }
+        save(*snapshot);
+        entries_.push_front({{ids.begin(), ids.end()}, pages, std::move(snapshot)});
+    }
+
+    template <class Restore>
+    auto restore(std::span<const TokenId> prompt, Pages& pages, Restore copy) -> std::size_t {
+        auto best = entries_.end();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            const auto n = it->ids.size();
+            if (n <= prompt.size() && (best == entries_.end() || n > best->ids.size()) &&
+                std::ranges::equal(it->ids, prompt.first(n)))
+                best = it;
+        }
+        if (best == entries_.end())
+            return 0;
+        copy(std::as_const(*best->slot));
+        pages = best->pages;
+        entries_.splice(entries_.begin(), entries_, best);
+        ++hits_;
+        reused_ += best->ids.size();
+        return best->ids.size();
+    }
+
     auto stats() const -> CacheStats {
-        return {layout.tokens, layout.page_bytes, layout.slot_bytes, reserved(),     peak_,
-                pages_.used(), slots_.used(),     pages_.reuses(),   slots_.reuses()};
+        return {
+            layout.tokens, layout.page_bytes, layout.slot_bytes, reserved(),      peak_,
+            pages_.used(), slots_.used(),     pages_.reuses(),   slots_.reuses(), entries_.size(),
+            hits_,         reused_,           evictions_};
+    }
+
+    void clear() {
+        entries_.clear();
+        trim();
     }
 
     void trim() {
@@ -120,12 +176,29 @@ template <class Page, class Slot> class CachePool {
     }
 
   private:
+    struct Entry {
+        std::vector<TokenId> ids;
+        Pages pages;
+        std::shared_ptr<Slot> slot;
+    };
+    std::list<Entry> entries_; // Most recently used first.
+    std::size_t hits_{}, reused_{}, evictions_{};
+
+    void evict() {
+        entries_.pop_back();
+        ++evictions_;
+    }
+
     auto reserved() const -> std::size_t {
         return pages_.count() * layout.page_bytes + slots_.count() * layout.slot_bytes;
     }
     void make_room(std::size_t bytes) {
         if (bytes > options.max_bytes - reserved())
             trim();
+        while (bytes > options.max_bytes - reserved() && !entries_.empty()) {
+            evict();
+            trim();
+        }
         if (bytes > options.max_bytes - reserved())
             throw CacheExhausted("model cache budget exhausted");
     }

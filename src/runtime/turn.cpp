@@ -50,6 +50,14 @@ void Turn::prepare(Backend& backend) {
         prefix.clear();
     }
     check_position();
+    if (prefix.empty() && sequence->checkpoint_interval()) {
+        const auto restored = sequence->restore_prefix(prompt_);
+        if (restored > prompt_.size() || restored % sequence->checkpoint_interval())
+            throw std::runtime_error("invalid restored prefix length");
+        const auto ids = prompt_.first(restored);
+        prefix.assign(ids.begin(), ids.end());
+        check_position();
+    }
     result.position = result.reused_tokens = prefix.size();
     started_ = true;
 }
@@ -70,6 +78,7 @@ bool Turn::cancelled() {
 auto Turn::begin_decode() -> std::optional<DecodeInput> {
     if (!decoding() || cancelled())
         return std::nullopt;
+    state_.sequence->prepare_decode();
     return DecodeInput{*state_.sequence, result.tokens.back()};
 }
 
@@ -95,23 +104,27 @@ void Turn::advance(Backend& backend, std::size_t budget) {
     if (!started_)
         prepare(backend);
     auto& [sequence, prefix] = state_;
-    const auto suffix = prompt_.subspan(prefix.size());
-    const auto block = suffix.first(std::min(budget, suffix.size()));
-    if (options_.should_stop) {
-        for (const auto id : block) {
+    const auto interval = sequence->checkpoint_interval();
+    while (budget && prefix.size() < prompt_.size()) {
+        auto n = std::min(budget, prompt_.size() - prefix.size());
+        if (interval)
+            n = std::min(n, interval - prefix.size() % interval);
+        if (options_.should_stop) {
             if (cancelled())
                 return;
-            sequence->step(id);
-            prefix.push_back(id);
-            result.position = prefix.size();
-            check_position();
+            n = 1;
+            sequence->step(prompt_[prefix.size()]);
+        } else {
+            sequence->prefill(prompt_.subspan(prefix.size(), n));
         }
-    } else if (!block.empty()) {
-        sequence->prefill(block);
+        const auto block = prompt_.subspan(prefix.size(), n);
         prefix.insert(prefix.end(), block.begin(), block.end());
+        budget -= n;
+        result.position = prefix.size();
+        check_position();
+        if (interval && prefix.size() % interval == 0)
+            sequence->save_prefix(prefix);
     }
-    check_position();
-    result.position = prefix.size();
     // Finishing prefill already produces the first distribution. Do not
     // forward the final prompt token again on the first decode iteration.
     if (prefix.size() >= prompt_.size())

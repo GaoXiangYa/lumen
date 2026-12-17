@@ -1,6 +1,7 @@
 #include "backends/cpu/ops.hpp"
 #include "backends/cuda/attention.hpp"
 #include "backends/cuda/ops.hpp"
+#include "cache_checks.hpp"
 #include "models/qwen35/delta_net.hpp"
 #include "models/qwen35/full_attention.hpp"
 #include "sample_file.hpp"
@@ -24,6 +25,26 @@ class CudaTest : public ::testing::Test {
             GTEST_SKIP() << "No CUDA device";
     }
 };
+
+TEST_F(CudaTest, PrefixForksMatchColdLogits) {
+    SampleFile file{Sample::deep_decoder};
+    const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};
+    check_prefixes(make_cuda_backend(file.path(), 4, cache));
+}
+
+TEST_F(CudaTest, PrefixCancellationKeepsSharedPagesAlive) {
+    SampleFile file{Sample::deep_decoder};
+    const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};
+    check_shared_lifetime(make_cuda_backend(file.path(), 4, cache));
+}
+
+TEST_F(CudaTest, CacheExhaustionIsLocalToTheAffectedRow) {
+    SampleFile file{Sample::deep_decoder};
+    const auto layout = CpuModel{file.path(), 1, {.page_tokens = 2}}.cache_stats();
+    const CacheOptions cache{.page_tokens = 2,
+                             .max_bytes = layout.slot_bytes * 2 + layout.page_bytes * 3};
+    check_budget_isolation(make_cuda_backend(file.path(), 4, cache));
+}
 
 TEST_F(CudaTest, OwnsStorageAndCopiesOnAnExplicitStream) {
     cuda::Stream stream;
@@ -339,6 +360,39 @@ TEST_F(CudaTest, SchedulerMergesDecodeAndSurvivesEarlyCompletion) {
 }
 
 #ifdef LUMEN_TEST_MODEL
+TEST_F(CudaTest, RealPrefixBranchMatchesIndependentGeneration) {
+    Engine engine{make_cuda_backend(LUMEN_TEST_MODEL, 32, {.page_tokens = 16, .max_prefixes = 4})};
+    std::vector<TokenId> a(48), b;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        a[i] = static_cast<TokenId>(i);
+    b = a;
+    b[35] = 114033;
+    GenerationOptions options;
+    options.max_new_tokens = 16;
+    std::vector<cpu::Vector> logits;
+    options.on_logits = [&](auto, auto scores) {
+        logits.emplace_back(scores.begin(), scores.end());
+    };
+    const auto cold = engine.generate(b, options);
+    const auto expected = std::move(logits);
+    engine.clear_cache();
+    const auto first = engine.generate(a, options);
+    logits.clear();
+    const auto fork = engine.generate(b, options);
+    ASSERT_EQ(fork.reused_tokens, 32U);
+    EXPECT_EQ(fork.tokens, cold.tokens);
+    EXPECT_EQ(fork.stop_reason, cold.stop_reason);
+    EXPECT_EQ(logits, expected);
+    EXPECT_EQ(engine.cache_stats().used_pages, 4U);
+    const auto hit = engine.generate(a, options);
+    EXPECT_EQ(hit.reused_tokens, 48U);
+    EXPECT_EQ(hit.tokens, first.tokens);
+    RecordProperty("decisions", static_cast<int>(expected.size()));
+    RecordProperty("page_bytes", std::to_string(engine.cache_stats().page_bytes));
+    RecordProperty("slot_bytes", std::to_string(engine.cache_stats().slot_bytes));
+    RecordProperty("peak_bytes", std::to_string(engine.cache_stats().peak_bytes));
+}
+
 TEST_F(CudaTest, RealBatchMatchesIndependentGreedyHistories) {
     Engine engine{make_cuda_backend(LUMEN_TEST_MODEL)};
     std::vector<GenerationRequest> requests{{{114033, 134780, 96948}},
