@@ -1,4 +1,5 @@
 #include <lumen/cpu_model.hpp>
+#include <lumen/engine.hpp>
 
 #include "sample_file.hpp"
 
@@ -16,6 +17,55 @@ void expect_same_layer(LayerTrace a, LayerTrace b) {
     EXPECT_TRUE(std::ranges::equal(a.recurrent, b.recurrent));
     EXPECT_TRUE(std::ranges::equal(a.keys, b.keys));
     EXPECT_TRUE(std::ranges::equal(a.values, b.values));
+}
+
+// Keep the test-only layer views out of the backend-neutral Session API.
+class TraceBackend final : public Backend {
+  public:
+    explicit TraceBackend(CpuModel& model) : model_{model} {}
+    auto info() const -> BackendInfo override { return model_.info(); }
+    auto create_sequence() -> std::unique_ptr<BackendSequence> override {
+        auto sequence = std::make_unique<CpuSequence>(model_.start_sequence());
+        latest = sequence.get();
+        return sequence;
+    }
+
+    const CpuSequence* latest = nullptr; // Borrowed while this test's session holds the sequence.
+
+  private:
+    CpuModel& model_;
+};
+
+TEST(CpuSequence, SessionMatchesFullReplayAtEveryLayerAfterReuseAndEdits) {
+    const SampleFile sample{Sample::deep_decoder};
+    CpuModel model{sample.path()};
+    auto backend = std::make_unique<TraceBackend>(model);
+    const auto* trace = backend.get();
+    Engine engine{std::move(backend)};
+    auto session = engine.start_session();
+    GenerationOptions options;
+    options.max_new_tokens = 1; // Only the prompt is forwarded for each decision.
+
+    const auto compare = [&](const std::vector<TokenId>& ids, std::size_t reused) {
+        const auto result = session.generate(ids, options);
+        EXPECT_EQ(result.reused_tokens, reused);
+        ASSERT_NE(trace->latest, nullptr);
+        const auto& actual = *trace->latest;
+        auto replay = model.start_sequence();
+        replay.prefill(ids);
+        ASSERT_EQ(actual.position(), ids.size());
+        ASSERT_EQ(actual.layer_count(), 8U);
+        EXPECT_EQ(actual.logits(), replay.logits());
+        for (std::size_t layer = 0; layer < actual.layer_count(); ++layer) {
+            SCOPED_TRACE(layer);
+            expect_same_layer(actual.layer(layer), replay.layer(layer));
+        }
+    };
+    compare({0, 1, 2}, 0);
+    compare({0, 1, 2, 1, 0, 2}, 3);
+    compare({0, 1, 0, 1, 0, 2}, 0);
+    compare({0, 1}, 0);
+    compare({0, 1, 2, 0}, 2);
 }
 
 TEST(CpuSequence, ProfilingAndParallelRowsPreserveLogitsAndLayerStates) {

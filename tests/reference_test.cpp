@@ -186,6 +186,31 @@ TEST(Qwen35Reference, DefaultAndTopOneMatchGreedyContinuation) {
     EXPECT_EQ(engine.generate(prompt, options).tokens, expected);
 }
 
+TEST(Qwen35Reference, SessionSuffixMatchesFullVocabularyReplay) {
+    Engine engine{LUMEN_TEST_MODEL};
+    auto session = engine.start_session();
+    GenerationOptions options;
+    options.max_new_tokens = 2;
+    std::vector<TokenId> ids{114033, 134780, 96948};
+    const auto first = session.generate(ids, options);
+    ASSERT_EQ(first.tokens, (std::vector<TokenId>{3709, 100590}));
+    ids.insert(ids.end(), first.tokens.begin(), first.tokens.end());
+
+    std::vector<float> logits;
+    options.on_logits = [&](auto, auto scores) {
+        logits.insert(logits.end(), scores.begin(), scores.end());
+    };
+    const auto incremental = session.generate(ids, options);
+    EXPECT_EQ(incremental.reused_tokens, 4U);
+    const auto saved = logits;
+    logits.clear();
+    const auto replay = engine.generate(ids, options);
+    EXPECT_EQ(incremental.tokens, replay.tokens);
+    EXPECT_EQ(incremental.stop_reason, replay.stop_reason);
+    ASSERT_EQ(logits.size(), 2U * 248320U);
+    EXPECT_EQ(saved, logits);
+}
+
 TEST(Qwen35Reference, FullDecoderOnFixedGreedyHistory) {
     // llama.cpp CPU with each GGUF, FP32 KV, one token at a time. Keep the
     // history fixed even on a mismatch so the first divergence is observable.

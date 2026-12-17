@@ -156,6 +156,51 @@ TEST(Engine, RejectsInvalidPromptsAndBudgetsBeforePrefill) {
     }
 }
 
+TEST(Session, InterleavedCpuSessionsMatchAllFreshLogitsAndSeededDecisions) {
+    const SampleFile file{Sample::deep_decoder};
+    Engine engine{file.path()};
+    auto a = engine.start_session();
+    auto b = engine.start_session();
+    GenerationOptions options;
+    options.max_new_tokens = 3;
+    options.sampling = {.temperature = 2, .top_p = 0.95, .seed = 42, .repeat_penalty = 1.5F};
+    using Trace = std::vector<std::pair<std::size_t, std::vector<float>>>;
+    const auto compare = [&](Session& session, const std::vector<TokenId>& ids,
+                             std::size_t reused) {
+        Trace trace;
+        auto turn = options;
+        turn.on_logits = [&](auto pos, auto scores) {
+            trace.emplace_back(pos, std::vector<float>{scores.begin(), scores.end()});
+        };
+        const auto reference = engine.generate(ids, turn);
+        const auto expected = std::move(trace);
+        trace.clear();
+        const auto result = session.generate(ids, turn);
+        EXPECT_EQ(result.reused_tokens, reused);
+        EXPECT_EQ(result.position, reference.position);
+        EXPECT_EQ(result.stop_reason, reference.stop_reason);
+        EXPECT_EQ(result.tokens, reference.tokens);
+        EXPECT_EQ(trace, expected);
+        auto next = ids;
+        next.insert(next.end(), result.tokens.begin(), result.tokens.end());
+        next.push_back(2);
+        return next;
+    };
+
+    const auto next_a = compare(a, {0, 1}, 0);
+    const auto next_b = compare(b, {2, 0, 1}, 0);
+    options.should_stop = [] { return false; }; // Interactive, cancellable prefill path.
+    const auto third_a = compare(a, next_a, 4);
+    EXPECT_EQ(b.position(), 5U);
+    options.context = next_b.size() + 1;
+    (void)compare(b, next_b, 5);
+    b.reset();
+    EXPECT_EQ(b.position(), 0U);
+    options.context.reset();
+    (void)compare(a, third_a, 8);
+    (void)compare(b, next_b, 0);
+}
+
 TEST(Engine, RepeatedRequestsHaveFreshRecurrentStateAndKv) {
     const SampleFile file{Sample::deep_decoder};
     Engine engine{file.path()};
