@@ -1,5 +1,8 @@
 #include "backends/cpu/ops.hpp"
+#include "backends/cuda/attention.hpp"
 #include "backends/cuda/ops.hpp"
+#include "models/qwen35/delta_net.hpp"
+#include "models/qwen35/full_attention.hpp"
 #include <cmath>
 #include <gtest/gtest.h>
 
@@ -103,6 +106,40 @@ TEST_F(CudaTest, BroadcastResidualAndGatedActivation) {
     cuda::binary(cuda::Binary::swiglu, out.view(), a.view(), out.view(), stream);
     cpu::swiglu(expected, cpu::Vector{1, 2, 3, 4, 5, 6});
     near(download(out.view(), stream), expected);
+}
+
+TEST_F(CudaTest, GatedAttentionMatchesGroupedQueriesAndEveryCachedPosition) {
+    cuda::Stream stream;
+    qwen35::ModelConfig c{};
+    c.head_dim = 10;
+    c.query_heads = 6;
+    c.kv_heads = 2;
+    c.max_context = 5;
+    c.rotary_dim = 6;
+    c.rope_base = 10000;
+    c.rms_epsilon = 1e-6F;
+    qwen35::KvState cpu_state;
+    const auto qn = values(10), kn = values(10, 1);
+    Array q_norm{{10}}, k_norm{{10}}, keys{{5, 2, 10}}, v{{5, 2, 10}}, scores{{6, 5}}, out{{60}},
+        qkv{{160}};
+    upload(q_norm.view(), qn, stream);
+    upload(k_norm.view(), kn, stream);
+    const cuda::FullState state{keys.view(), v.view(), scores.view()};
+    for (std::size_t t = 0; t < 5; ++t) {
+        const auto data = values(160, static_cast<float>(t));
+        const cpu::Input x{data};
+        const auto expected = qwen35::full_attention(
+            c, {x.first(120), x.subspan(120, 20), x.last(20)}, qn, kn, cpu_state);
+        upload(qkv.view(), data, stream);
+        cuda::full_attention(qkv.view(), q_norm.view(), k_norm.view(), state, out.view(), t, 6,
+                             10000, 1e-6F, stream);
+        near(download(out.view(), stream), expected);
+        near(download(keys.view().strided_slice(0, 0, t + 1), stream), cpu_state.keys);
+        near(download(v.view().strided_slice(0, 0, t + 1), stream), cpu_state.values);
+    }
+    EXPECT_THROW(cuda::full_attention(qkv.view(), q_norm.view(), k_norm.view(), state, out.view(),
+                                      5, 6, 10000, 1e-6F, stream),
+                 std::invalid_argument);
 }
 } // namespace
 } // namespace lumen::test

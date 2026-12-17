@@ -75,7 +75,8 @@ if(LUMEN_CUDA)
     set_target_properties(lumen_core PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON
         CUDA_EXTENSIONS OFF CUDA_RUNTIME_LIBRARY Shared)
     target_sources(lumen_core PRIVATE src/backends/cuda/runtime.cpp
-        src/backends/cuda/matrix.cu src/backends/cuda/ops.cu)
+        src/backends/cuda/matrix.cu src/backends/cuda/ops.cu
+        src/backends/cuda/attention.cu)
     target_compile_definitions(lumen_core PUBLIC LUMEN_CUDA=1)
     target_link_libraries(lumen_core PRIVATE CUDA::cudart)
 endif()
