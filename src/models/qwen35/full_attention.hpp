@@ -3,6 +3,7 @@
 #include "backends/cpu/ops.hpp"
 #include "core/tensor.hpp"
 #include "model.hpp"
+#include <lumen/backend.hpp>
 #include <memory>
 
 namespace lumen::qwen35 {
@@ -28,6 +29,7 @@ struct AttentionInputs {
 // Normalize and rotate Q/K, append this position, then read the causal prefix.
 [[nodiscard]] auto full_attention(const ModelConfig& config, AttentionInputs x, cpu::Input q_norm,
                                   cpu::Input k_norm, KvState& state,
-                                  const CpuKvPages* pages = nullptr) -> cpu::Vector;
+                                  const CpuKvPages* pages = nullptr,
+                                  AttentionMode mode = AttentionMode::standard) -> cpu::Vector;
 
 } // namespace lumen::qwen35

@@ -20,6 +20,34 @@ auto attention_config() -> ModelConfig {
     return c;
 }
 
+TEST(FullAttention, FlashMatchesReferenceAcrossTilesAndLargeLogits) {
+    auto c = attention_config();
+    c.max_context = 69;
+    c.head_dim = 6; // Only the first pair rotates.
+    for (float gain : {0.F, 1.F, 15.F}) {
+        KvState reference, flash;
+        Vector qg(48), keys(12), values(12), norm(6, gain);
+        for (std::size_t t = 0; t < c.max_context; ++t) {
+            SCOPED_TRACE(t);
+            for (std::size_t i = 0; i < qg.size(); ++i)
+                qg[i] = std::sin(float(i + t));
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                keys[i] = std::cos(float(i + 3 * t));
+                values[i] = std::sin(float(5 * i + t));
+            }
+            const AttentionInputs x{qg, keys, values};
+            const auto expected = full_attention(c, x, norm, norm, reference);
+            const auto actual =
+                full_attention(c, x, norm, norm, flash, nullptr, AttentionMode::flash);
+            ASSERT_EQ(actual.size(), expected.size());
+            for (std::size_t j = 0; j < actual.size(); ++j)
+                EXPECT_NEAR(actual[j], expected[j], 2e-6F);
+        }
+        EXPECT_EQ(flash.keys, reference.keys);
+        EXPECT_EQ(flash.values, reference.values);
+    }
+}
+
 TEST(FullAttention, GroupsAdjacentQueriesAndSplitsPerHeadGates) {
     const auto c = attention_config();
     KvState state;

@@ -41,7 +41,8 @@ class DecoderLayer {
     DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind)
         : weights_{load_layer(reader, index, kind)} {}
     void forward(const ModelConfig& config, cpu::Input input, LayerState& state, int threads = 1,
-                 CpuProfile* profile = nullptr, const CpuKvPages* pages = nullptr) const;
+                 CpuProfile* profile = nullptr, const CpuKvPages* pages = nullptr,
+                 AttentionMode mode = AttentionMode::standard) const;
 
   private:
     HostWeights weights_;

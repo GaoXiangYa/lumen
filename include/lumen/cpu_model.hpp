@@ -22,7 +22,8 @@ struct CpuProfile {
 // Sequences share the model's GGUF stream. Serialize calls that use the same model.
 class CpuModel final : public Backend {
   public:
-    explicit CpuModel(const std::filesystem::path& path, int threads = 1, CacheOptions cache = {});
+    explicit CpuModel(const std::filesystem::path& path, int threads = 1, CacheOptions cache = {},
+                      AttentionMode attention = AttentionMode::standard);
     [[nodiscard]] static auto max_threads() noexcept -> int;
     ~CpuModel() override;
     CpuModel(CpuModel&&) noexcept;

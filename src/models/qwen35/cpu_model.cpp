@@ -33,6 +33,7 @@ using CpuCache = qwen35::CachePool<Tensor<float>, CpuSlot>;
 
 struct CpuModel::Impl {
     int threads;
+    AttentionMode attention;
     WeightReader weights;
     qwen35::ModelConfig config;
     CpuCache cache;
@@ -50,9 +51,9 @@ struct CpuModel::Impl {
         weights.read("token_embd.weight", std::uint64_t{id} * config.hidden, row);
     }
 
-    Impl(const std::filesystem::path& path, int workers, CacheOptions limits)
-        : threads{workers}, weights{path}, config{qwen35::read_config(weights.document())},
-          cache{config, limits} {
+    Impl(const std::filesystem::path& path, int workers, CacheOptions limits, AttentionMode mode)
+        : threads{workers}, attention{mode}, weights{path},
+          config{qwen35::read_config(weights.document())}, cache{config, limits} {
         eos = qwen35::validate_model(weights.document(), config);
     }
 };
@@ -65,11 +66,12 @@ auto CpuModel::max_threads() noexcept -> int {
 #endif
 }
 
-CpuModel::CpuModel(const std::filesystem::path& path, int threads, CacheOptions cache) {
+CpuModel::CpuModel(const std::filesystem::path& path, int threads, CacheOptions cache,
+                   AttentionMode attention) {
     if (threads < 1 || threads > max_threads()) {
         throw std::invalid_argument("CPU threads: expected 1.." + std::to_string(max_threads()));
     }
-    impl_ = std::make_shared<Impl>(path, threads, cache);
+    impl_ = std::make_shared<Impl>(path, threads, cache, attention);
 }
 CpuModel::~CpuModel() = default;
 CpuModel::CpuModel(CpuModel&&) noexcept = default;
@@ -240,7 +242,8 @@ void CpuSequence::step(TokenId id, CpuProfile* profile) {
         for (std::size_t i = 0; i < layer_count(); ++i) {
             auto& state = impl_->slot->layers[i];
             const auto pages = impl_->view(i);
-            model.layers[i].forward(model.config, input, state, model.threads, profile, &pages);
+            model.layers[i].forward(model.config, input, state, model.threads, profile, &pages,
+                                    model.attention);
             input = state.hidden;
         }
     } catch (...) {

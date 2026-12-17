@@ -1,13 +1,50 @@
 #include "full_attention.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 
 namespace lumen::qwen35 {
+namespace {
+// One causal query, one KV tile at a time. The zero-initialized output doubles
+// as the unnormalized numerator, so scratch space is independent of context.
+void flash_attention(cpu::Input query, std::span<float> head, std::size_t length,
+                     std::size_t kv_head, float scale, const auto& read_head) {
+    std::array<float, 32> scores;
+    float maximum = -std::numeric_limits<float>::infinity();
+    float sum = 0;
+    for (std::size_t start = 0; start < length; start += scores.size()) {
+        const auto count = std::min(scores.size(), length - start);
+        float next = maximum;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto key = read_head(start + i, 0, kv_head);
+            scores[i] = scale * std::inner_product(query.begin(), query.end(), key.begin(), 0.F);
+            next = std::max(next, scores[i]);
+        }
+        // A larger maximum changes the scale of BOTH accumulated quantities.
+        const float correction = std::exp(maximum - next);
+        maximum = next;
+        sum *= correction;
+        for (auto& x : head)
+            x *= correction;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float weight = std::exp(scores[i] - maximum);
+            sum += weight;
+            const auto value = read_head(start + i, 1, kv_head);
+            for (std::size_t j = 0; j < head.size(); ++j)
+                head[j] += weight * value[j];
+        }
+    }
+    for (auto& x : head)
+        x /= sum;
+}
+} // namespace
 
 auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, cpu::Input k_norm,
-                    KvState& state, const CpuKvPages* pages) -> cpu::Vector {
+                    KvState& state, const CpuKvPages* pages, AttentionMode mode) -> cpu::Vector {
     const std::size_t dim = c.head_dim;
     const auto width = c.kv_heads * dim;
     if (!width || !c.query_heads || c.query_heads % c.kv_heads != 0 ||
@@ -45,7 +82,7 @@ auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, 
     const TensorView<const float> query_gate{x.query_gate, {c.query_heads, 2, dim}};
 
     const float scale = 1 / std::sqrt(static_cast<float>(dim));
-    cpu::Vector scores(position + 1);
+    cpu::Vector scores(mode == AttentionMode::flash ? 0 : position + 1);
     cpu::Vector output(c.query_heads * dim);
     const TensorView<float> heads{std::span{output}, {c.query_heads, dim}};
     for (std::size_t h = 0; h < c.query_heads; ++h) {
@@ -58,16 +95,21 @@ auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, 
 
         // GQA shares each KV head across a consecutive group of query heads.
         const auto kv_head = h / (c.query_heads / c.kv_heads);
-        for (std::size_t t = 0; t <= position; ++t) {
-            const auto key = read_head(t, 0, kv_head);
-            scores[t] = scale * std::inner_product(query.begin(), query.end(), key.begin(), 0.F);
-        }
-        cpu::softmax(scores);
         auto head = heads.slice(h).span();
-        for (std::size_t t = 0; t <= position; ++t) {
-            const auto value = read_head(t, 1, kv_head);
-            for (std::size_t j = 0; j < dim; ++j) {
-                head[j] += scores[t] * value[j];
+        if (mode == AttentionMode::flash) {
+            flash_attention(query, head, position + 1, kv_head, scale, read_head);
+        } else {
+            for (std::size_t t = 0; t <= position; ++t) {
+                const auto key = read_head(t, 0, kv_head);
+                scores[t] =
+                    scale * std::inner_product(query.begin(), query.end(), key.begin(), 0.F);
+            }
+            cpu::softmax(scores);
+            for (std::size_t t = 0; t <= position; ++t) {
+                const auto value = read_head(t, 1, kv_head);
+                for (std::size_t j = 0; j < dim; ++j) {
+                    head[j] += scores[t] * value[j];
+                }
             }
         }
         for (std::size_t j = 0; j < dim; ++j) {

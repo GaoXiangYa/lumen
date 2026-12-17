@@ -79,6 +79,12 @@ TEST(CpuSequence, PrefixForksMatchColdLogits) {
     check_prefixes(std::make_unique<CpuModel>(file.path(), 1, cache));
 }
 
+TEST(CpuSequence, FlashReusesPagedPrefixes) {
+    SampleFile file{Sample::deep_decoder};
+    const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};
+    check_prefixes(std::make_unique<CpuModel>(file.path(), 1, cache, AttentionMode::flash));
+}
+
 TEST(CpuSequence, PrefixCancellationKeepsSharedPagesAlive) {
     SampleFile file{Sample::deep_decoder};
     const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};

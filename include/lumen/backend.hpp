@@ -12,6 +12,9 @@
 
 namespace lumen {
 
+// Selected once per model so cached prefixes use the same arithmetic as decoding.
+enum class AttentionMode { standard, flash };
+
 // Immutable for the lifetime of a loaded backend. Token IDs are in [0, vocab_size).
 struct BackendInfo {
     std::string name;
