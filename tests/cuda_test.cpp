@@ -32,6 +32,12 @@ TEST_F(CudaTest, PrefixForksMatchColdLogits) {
     check_prefixes(make_cuda_backend(file.path(), 4, cache));
 }
 
+TEST_F(CudaTest, FlashReusesPagedPrefixes) {
+    SampleFile file{Sample::deep_decoder};
+    const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};
+    check_prefixes(make_cuda_backend(file.path(), 4, cache, AttentionMode::flash));
+}
+
 TEST_F(CudaTest, PrefixCancellationKeepsSharedPagesAlive) {
     SampleFile file{Sample::deep_decoder};
     const CacheOptions cache{.page_tokens = 2, .max_prefixes = 4};
@@ -167,6 +173,38 @@ TEST_F(CudaTest, GatedAttentionMatchesGroupedQueriesAndEveryCachedPosition) {
                  std::invalid_argument);
 }
 
+TEST_F(CudaTest, FlashPrefillAndDecodeMatchCausalStepsAcrossTiles) {
+    cuda::Stream stream;
+    constexpr std::size_t length = 69, heads = 4, kv = 2;
+    for (const std::size_t dim : {10U, 256U}) {
+        SCOPED_TRACE(dim);
+        const auto width = heads * dim, packed = 2 * (heads + kv) * dim;
+        Array input{{length, packed}}, norm{{dim}}, out{{length, width}}, ref{{length, width}},
+            keys{{length, kv, dim}}, vals{{length, kv, dim}}, scores{{heads, length}},
+            ref_keys{{length, kv, dim}}, ref_vals{{length, kv, dim}};
+        upload(input.view(), values(length * packed), stream);
+        upload(norm.view(), cpu::Vector(dim, dim == 10 ? 10.F : 1.F), stream);
+        const cuda::FullState standard{ref_keys.view(), ref_vals.view(), scores.view()};
+        const cuda::FullState flash{keys.view(), vals.view(), std::nullopt};
+        for (std::size_t t = 0; t < length; ++t) {
+            cuda::full_attention(input.view().slice(t), norm.view(), norm.view(), standard,
+                                 ref.view().slice(t), t, 6, 10000, 1e-6F, stream);
+        }
+        std::size_t start = 0;
+        // Include query groups that straddle a 32-key boundary and a single-token tail.
+        for (const auto n : {1U, 29U, 7U, 31U, 1U}) {
+            cuda::full_attention(input.view().strided_slice(0, start, n), norm.view(), norm.view(),
+                                 flash, out.view().strided_slice(0, start, n), start, 6, 10000,
+                                 1e-6F, stream);
+            start += n;
+        }
+        near(download(out.view(), stream), download(ref.view(), stream), 3e-5F);
+        EXPECT_THROW(cuda::full_attention(input.view(), norm.view(), norm.view(), flash, out.view(),
+                                          1, 6, 10000, 1e-6F, stream),
+                     std::invalid_argument);
+    }
+}
+
 TEST_F(CudaTest, DeltaNetMatchesRawHistoryAndAllRecurrentColumns) {
     cuda::Stream stream;
     for (const auto width : {1U, 4U}) {
@@ -293,14 +331,15 @@ TEST_F(CudaTest, ChunkedPromptMatchesStepsIncludingGrowthAndTail) {
     EXPECT_THROW((void)make_cuda_backend(file.path(), 0), std::invalid_argument);
 }
 
-TEST_F(CudaTest, BatchDecodePreservesIndependentRowsAcrossReorderingAndKvGrowth) {
+void check_batch_decode(AttentionMode mode) {
     SampleFile file{Sample::deep_decoder};
-    auto gpu = make_cuda_backend(file.path(), 4, {.page_tokens = 3});
+    auto gpu = make_cuda_backend(file.path(), 4, {.page_tokens = 3}, mode);
+    auto standard = make_cuda_backend(file.path(), 1, {.page_tokens = 3});
     std::vector<std::unique_ptr<BackendSequence>> batch, reference;
     for (std::size_t i = 0; i < 4; ++i) {
         const std::vector<TokenId> ids(2 * i + 2, static_cast<TokenId>(i % 3));
         batch.push_back(gpu->create_sequence());
-        reference.push_back(gpu->create_sequence());
+        reference.push_back(standard->create_sequence());
         batch.back()->prefill(ids);
         reference.back()->prefill(ids);
     }
@@ -327,6 +366,14 @@ TEST_F(CudaTest, BatchDecodePreservesIndependentRowsAcrossReorderingAndKvGrowth)
                 near(actual[layer], expected[layer], 1e-4F);
         }
     }
+}
+
+TEST_F(CudaTest, BatchDecodePreservesIndependentRowsAcrossReorderingAndKvGrowth) {
+    check_batch_decode(AttentionMode::standard);
+}
+
+TEST_F(CudaTest, FlashMatchesStandardAcrossPageBoundariesAndBatchReordering) {
+    check_batch_decode(AttentionMode::flash);
 }
 
 TEST_F(CudaTest, SchedulerMergesDecodeAndSurvivesEarlyCompletion) {

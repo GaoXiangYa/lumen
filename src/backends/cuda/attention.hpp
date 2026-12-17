@@ -5,9 +5,12 @@
 namespace lumen::cuda {
 
 // Packed projection [Q0, gate0, Q1, gate1, ..., K, V]. Cache layout is
-// [capacity, kv_heads, dim]. Scores scratch needs query_heads * (position+1).
+// [capacity, kv_heads, dim]. A standard invocation uses one row and a scratch
+// buffer of query_heads * (position+1) scores. With no scratch, FlashAttention
+// accepts consecutive [rows, width] inputs fitting the current writable page.
 struct FullState {
-    Output keys, values, scores;
+    Output keys, values;
+    std::optional<Output> scores;
     // keys/values address the writable page. Historical reads follow the
     // device table, or use the contiguous reference layout when it is null.
     const float* const* pages = nullptr;

@@ -117,14 +117,16 @@ struct Model final : Backend {
     Config config;
     DeviceCache cache;
     std::size_t chunk;
+    AttentionMode attention;
     std::optional<TokenId> eos;
     Array embedding, output_norm;
     std::optional<Array> output;
     std::vector<Weights> layers;
 
-    Model(WeightReader& reader, const Stream& stream, std::size_t chunk_size, CacheOptions limits)
+    Model(WeightReader& reader, const Stream& stream, std::size_t chunk_size, CacheOptions limits,
+          AttentionMode mode)
         : config{qwen35::read_config(reader.document())}, cache{config, limits},
-          chunk{std::min<std::size_t>(config.max_context, chunk_size)},
+          chunk{std::min<std::size_t>(config.max_context, chunk_size)}, attention{mode},
           eos{qwen35::validate_model(reader.document(), config)},
           embedding{table(reader, config, "token_embd.weight", stream)},
           output_norm{to_device(reader.load("output_norm.weight"), {config.hidden}, stream)} {
@@ -274,7 +276,7 @@ class Sequence final : public BackendSequence {
         ensure_slot();
         model_.cache.reserve(pages_, required);
         table_.update(pages_, stream_);
-        if (required > capacity_) {
+        if (model_.attention == AttentionMode::standard && required > capacity_) {
             const auto next = std::min<std::size_t>(
                 c_.max_context, std::max(required, capacity_ ? 2 * capacity_ : std::size_t{8}));
             scores_.emplace(Shape{c_.query_heads, next});
@@ -289,7 +291,7 @@ class Sequence final : public BackendSequence {
         const Shape shape{layout.tokens, c_.kv_heads, c_.head_dim};
         return {page.slice(0).reshape(shape),
                 page.slice(1).reshape(shape),
-                scores_->view(),
+                scores_ ? std::optional{scores_->view()} : std::nullopt,
                 table_.data(),
                 pages_.size(),
                 index};
@@ -342,12 +344,20 @@ class Sequence final : public BackendSequence {
             const auto& full = std::get<Weights::Full>(w.attention);
             const auto packed = scratch(packed_, full.qkv.shape()[0]);
             project(full.qkv.view(), norm, packed);
-            for (std::size_t t = 0; t < n; ++t) {
+            for (std::size_t t = 0; t < n;) {
                 auto& seq = owner(t);
                 const auto position = owners.empty() ? position_ + t : seq.position_;
-                cuda::full_attention(packed.slice(t), full.q_norm.view(), full.k_norm.view(),
-                                     seq.kv(layer, position), attn.slice(t), position,
-                                     c_.rotary_dim, c_.rope_base, c_.rms_epsilon, stream_);
+                // A prefill block can share K/V reads, but writes must stay on
+                // one page. Decode rows always have independent page tables.
+                const auto page = model_.cache.layout.tokens;
+                const auto count = owners.empty() && model_.attention == AttentionMode::flash
+                                       ? std::min(n - t, page - position % page)
+                                       : 1;
+                cuda::full_attention(packed.strided_slice(0, t, count), full.q_norm.view(),
+                                     full.k_norm.view(), seq.kv(layer, position),
+                                     attn.strided_slice(0, t, count), position, c_.rotary_dim,
+                                     c_.rope_base, c_.rms_epsilon, stream_);
+                t += count;
             }
         }
         project(w.output.view(), attn, residual);
@@ -420,12 +430,12 @@ auto Model::create_sequence() -> std::unique_ptr<BackendSequence> {
 } // namespace
 
 auto make_cuda_backend(const std::filesystem::path& path, std::size_t prefill_chunk,
-                       CacheOptions cache) -> std::unique_ptr<Backend> {
+                       CacheOptions cache, AttentionMode attention) -> std::unique_ptr<Backend> {
     if (!prefill_chunk || prefill_chunk > 65535 * 16)
         throw std::invalid_argument("invalid CUDA prefill chunk size");
     WeightReader reader{path};
     cuda::Stream stream;
-    return std::make_unique<Model>(reader, stream, prefill_chunk, cache);
+    return std::make_unique<Model>(reader, stream, prefill_chunk, cache, attention);
 }
 
 auto cuda_layer_count(const Backend& backend) -> std::size_t {
