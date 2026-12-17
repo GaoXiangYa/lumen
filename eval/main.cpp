@@ -79,8 +79,8 @@ auto run(std::span<char*> args) -> int {
             throw UsageError("missing value for " + std::string{flag});
         }
         const std::string_view value = args[i];
-        if (flag == "--device") {
-            device.set(value);
+        if (device.parse(flag, value)) {
+            continue;
         } else if (flag == "--threads") {
             threads = parse_number<int>(value, "invalid --threads");
         } else if (recording && flag == "--ids") {
@@ -110,10 +110,14 @@ auto run(std::span<char*> args) -> int {
     if (device.is_cuda())
         trace = cuda_hidden_layers;
 #endif
-    const std::string build = "lumen " LUMEN_EVAL_REVISION " " LUMEN_EVAL_BUILD;
+    std::string build = "lumen " LUMEN_EVAL_REVISION " " LUMEN_EVAL_BUILD;
+    if (device.attention() == AttentionMode::flash)
+        build += " flash_attn=on";
     if (recording) {
 #ifdef LUMEN_LLAMA_REVISION
         if (use_llama) {
+            if (device.attention() == AttentionMode::flash)
+                throw UsageError("--flash-attn on requires a Lumen backend");
             if (device.is_cuda())
                 throw UsageError("--llama requires CPU");
             if (layers) {

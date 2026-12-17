@@ -29,7 +29,7 @@ constexpr std::string_view usage =
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
     "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
 #ifdef LUMEN_TOKENIZER
-    "       lumen trace MODEL.gguf --text TEXT [--literal] [--layers N]\n"
+    "       lumen trace MODEL.gguf --text TEXT [--literal] [--layers N] [--flash-attn on|off]\n"
     "       lumen generate MODEL.gguf --prompt TEXT [options]\n"
     "       lumen tokenize MODEL.gguf --text TEXT [--literal]\n"
     "       lumen detokenize MODEL.gguf --ids ID,ID,...\n"
@@ -39,7 +39,7 @@ constexpr std::string_view usage =
     "                  [--show-prompt] [options]\n"
     "  Chat: auto follows the GGUF template. --show-prompt prints rendered text to stderr.\n"
 #endif
-    "       lumen trace MODEL.gguf --ids ID,ID,... [--layers N]\n"
+    "       lumen trace MODEL.gguf --ids ID,ID,... [--layers N] [--flash-attn on|off]\n"
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
     "       lumen project MODEL.gguf --hidden X,X,...\n"
     "       lumen generate MODEL.gguf --ids ID,ID,... [options]\n"
@@ -111,9 +111,14 @@ auto tokenize(const char* path, Args args) -> std::vector<lumen::TokenId> {
 #endif
 
 void trace(const char* path, Args args) {
-    std::size_t layers = 4;
-    if (args.size() >= 4 && args[args.size() - 2] == std::string_view{"--layers"}) {
-        layers = positive_number(args.back(), "--layers requires a positive integer");
+    std::optional<std::size_t> layers;
+    lumen::cli::DeviceArgs device;
+    while (args.size() >= 4) {
+        const std::string_view flag = args[args.size() - 2];
+        if (flag == "--layers" && !layers)
+            layers = positive_number(args.back(), "--layers requires a positive integer");
+        else if (flag != "--flash-attn" || !device.parse(flag, args.back()))
+            throw UsageError("invalid or duplicate trace option: " + std::string{flag});
         args = args.first(args.size() - 2);
     }
     std::vector<lumen::TokenId> ids;
@@ -129,7 +134,8 @@ void trace(const char* path, Args args) {
         throw UsageError("trace needs at least one token");
     }
 
-    auto sequence = lumen::CpuModel{path}.start_sequence(layers);
+    auto sequence =
+        lumen::CpuModel{path, 1, {}, device.attention()}.start_sequence(layers.value_or(4));
     for (const auto id : ids) {
         sequence.step(id);
         std::cout << "position=" << sequence.position() - 1 << " token=" << id << '\n';
@@ -221,7 +227,7 @@ void generate(const char* path, Args args, bool chat = false) {
             throw UsageError("missing value or invalid flag: " + std::string{flag});
         }
         const std::string_view value = args[++i];
-        if (sampling.parse(flag, value)) {
+        if (sampling.parse(flag, value) || device.parse(flag, value)) {
             continue;
         }
         if (flag == "--ids" && !chat && !has_input) {
@@ -238,8 +244,6 @@ void generate(const char* path, Args args, bool chat = false) {
         } else if (chat && flag == "--thinking" && !chat_args.thinking) {
             chat_args.thinking = value;
 #endif
-        } else if (flag == "--device") {
-            device.set(value);
         } else if (flag == "--max-new-tokens" && !has_limit) {
             options.max_new_tokens = parse_number<std::uint32_t>(
                 value, "--max-new-tokens requires a nonnegative integer");

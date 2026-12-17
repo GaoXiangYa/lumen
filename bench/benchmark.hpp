@@ -17,6 +17,7 @@ struct Options {
     int threads = 1;
     bool profile = false;
     bool use_cuda = false;
+    AttentionMode attention = AttentionMode::standard;
     std::size_t requests{}; // Zero selects the original single-sequence microbenchmark.
     SchedulerOptions scheduler{};
     CacheOptions cache{};

@@ -103,7 +103,7 @@ auto parse(int argc, char** argv) -> Config {
             throw std::invalid_argument("missing value or invalid option: " + std::string{flag});
         }
         const std::string_view value = argv[i];
-        if (sampling.parse(flag, value)) {
+        if (sampling.parse(flag, value) || config.device.parse(flag, value)) {
             continue;
         }
         if ((flag == "-m" || flag == "--model") && config.model.empty()) {
@@ -116,8 +116,6 @@ auto parse(int argc, char** argv) -> Config {
             config.generation.max_new_tokens = positive(flag, value);
         } else if (flag == "-c" || flag == "--context") {
             config.generation.context = positive(flag, value);
-        } else if (flag == "--device") {
-            config.device.set(value);
         } else if (flag == "--thinking") {
             config.chat.enable_thinking = thinking(value);
         } else {

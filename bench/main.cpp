@@ -115,9 +115,8 @@ auto parse(int argc, char** argv) -> Arguments {
         } else if (flag == "--prefill-chunk") {
             scheduling = true;
             options.scheduler.prefill_chunk = number(flag, value);
-        } else if (flag == "--device") {
-            device.set(value);
-            options.use_cuda = device.is_cuda();
+        } else if (device.parse(flag, value)) {
+            continue;
         } else if (flag == "-p" || flag == "--prompt-tokens") {
             options.prompt = number(flag, value);
         } else if (flag == "-n" || flag == "--n-gen" || flag == "--max-new-tokens") {
@@ -143,6 +142,8 @@ auto parse(int argc, char** argv) -> Arguments {
             throw std::invalid_argument("invalid or conflicting option: " + std::string{flag});
         }
     }
+    options.use_cuda = device.is_cuda();
+    options.attention = device.attention();
     if (args.model.empty()) {
         throw std::invalid_argument("missing GGUF path");
     }
@@ -174,6 +175,7 @@ void table(const Arguments& args, const Report& report, std::optional<double> pe
     std::cout << "lumen-bench | " << (o.use_cuda ? "CUDA" : "CPU") << " | " LUMEN_BENCH_BUILD "\n"
               << args.model << '\n'
               << "layers=" << report.layers << " threads=" << o.threads << " prompt=" << o.prompt
+              << " flash_attn=" << (o.attention == lumen::AttentionMode::flash ? "on" : "off")
               << " generate=" << o.generate << " warmup=" << o.warmup
               << " repetitions=" << o.repeats << " profile=" << (o.profile ? "on" : "off") << '\n'
               << std::fixed << std::setprecision(3) << "load_ms=" << report.load_ms
@@ -233,8 +235,9 @@ void json(const Arguments& args, const Report& report, std::optional<double> pea
     std::cout << R"(,"layers":)" << report.layers << R"(,"threads":)" << o.threads
               << R"(,"prompt_tokens":)" << o.prompt << R"(,"generated_tokens":)" << o.generate
               << R"(,"warmup":)" << o.warmup << R"(,"repetitions":)" << o.repeats
-              << R"(,"profile":)" << std::boolalpha << o.profile << R"(,"load_ms":)"
-              << report.load_ms << R"(,"peak_rss_mib":)";
+              << R"(,"profile":)" << std::boolalpha << o.profile << R"(,"flash_attn":)"
+              << (o.attention == lumen::AttentionMode::flash) << R"(,"load_ms":)" << report.load_ms
+              << R"(,"peak_rss_mib":)";
     if (peak) {
         std::cout << *peak;
     } else {

@@ -140,12 +140,12 @@ auto run(const std::filesystem::path& path, const Options& options) -> Report {
 #ifdef LUMEN_CUDA
         if (options.profile || options.threads != 1)
             throw std::invalid_argument("CPU-only benchmark options");
-        model = make_cuda_backend(path, 32, options.cache);
+        model = make_cuda_backend(path, 32, options.cache, options.attention);
 #else
         throw std::invalid_argument("CUDA is disabled");
 #endif
     } else {
-        model = std::make_unique<CpuModel>(path, options.threads, options.cache);
+        model = std::make_unique<CpuModel>(path, options.threads, options.cache, options.attention);
     }
     const auto info = model->info();
     if (options.prompt > info.max_context || options.generate > info.max_context - options.prompt)

@@ -68,11 +68,17 @@ cli_test(context_invalid 2 "positive integer" inspect tiny.gguf --context 4x)
 cli_test(unknown_flag 2 "Invalid argument" inspect tiny.gguf --unknown)
 
 cli_test(trace 0 "position=0 token=0;layer=0 DeltaNet conv=16 recurrent=8;layer=3 FullAttention keys=2 values=2;position=1 token=1;layer=3 FullAttention keys=4 values=4;hidden=4 h[0]=" trace decoder.gguf --ids 0,1)
+cli_test(trace_flash 0 "layer=7 FullAttention keys=4 values=4"
+    trace deep.gguf --ids 0,1 --flash-attn on --layers 8)
 cli_test(trace_invalid_id 1 "outside vocabulary" trace decoder.gguf --ids 3)
 cli_test(trace_full 0 "layer=7 FullAttention keys=2 values=2" trace deep.gguf --ids 0 --layers 8)
 cli_test(trace_zero 2 "--layers requires a positive integer" trace deep.gguf --ids 0 --layers 0)
 cli_test(skip_mtp 0 "Layers: 8 (6 DeltaNet, 2 full attention);Skipped MTP blocks: 1" inspect deep.gguf)
 cli_test(generate_ids 0 "stdout=65,66\n;prompt=64;position=1 top: 65=;stop=eos position=3" generate generation.gguf --device cpu --ids 64 --max-new-tokens 4 --greedy --show-top 2)
+cli_test(generate_flash 0 "stdout=65,66\n" generate generation.gguf --ids 64 --flash-attn on)
+cli_test(generate_standard 0 "stdout=65,66\n" generate generation.gguf --flash-attn off --ids 64)
+cli_test(flash_invalid 2 "--flash-attn expects on or off" generate deep.gguf --ids 0 --flash-attn yes)
+cli_test(flash_duplicate 2 "duplicate --flash-attn" generate deep.gguf --flash-attn off --ids 0 --flash-attn on)
 cli_test(sample_ids 0 "stdout=2,2,1,0\n;position=1 top: 1=6.11;stop=max_new_tokens"
     generate numeric.gguf --ids 0 --max-new-tokens 4 --temperature 10 --top-k 2 --top-p 0.95 --seed 42 --show-top 3)
 cli_test(sample_zero 0 "stdout=65,66\n" generate generation.gguf --ids 64 --temperature 0 --top-k 0 --top-p 1 --seed 0)
@@ -96,7 +102,9 @@ cli_test(generate_overflow 1 "prompt exceeds context limit" generate numeric.ggu
 if(LUMEN_CUDA)
     cli_test(cuda_generate 0 "stdout=65,66\n;stop=eos position=3"
         generate generation.gguf --device cuda --ids 64 --max-new-tokens 4 --show-top 2)
-    set_tests_properties(cuda_generate PROPERTIES LABELS "cli;cuda"
+    cli_test(cuda_flash_generate 0 "stdout=65,66\n;stop=eos position=3"
+        generate generation.gguf --flash-attn on --device cuda --ids 64 --max-new-tokens 4 --show-top 2)
+    set_tests_properties(cuda_generate cuda_flash_generate PROPERTIES LABELS "cli;cuda"
         SKIP_REGULAR_EXPRESSION "no CUDA-capable device|CUDA driver version is insufficient")
     cli_test(generate_device 2 "expects cpu or cuda" generate numeric.gguf --ids 0 --device invalid)
 else()
@@ -128,6 +136,7 @@ if(LUMEN_CHAT)
         chat generation.gguf --prompt x --thinking auto --show-top 1)
     cli_test(sample_chat 0 "stdout=!;position=3 top: 65="
         chat generation.gguf --prompt x --temperature 100 --top-k 2 --seed 42 --max-new-tokens 1 --show-top 1)
+    cli_test(chat_flash 0 "stdout=bc" chat generation.gguf --prompt x --flash-attn on)
     cli_test(chat_system 0 "stdout=bc;s<|im_end|>x<|im_end|><think>a;prompt=82,261,87,261,262,64"
         chat generation.gguf --system s --prompt x --thinking on --show-prompt --show-top 1)
     cli_test(chat_preview 0 "stdout=;x<|im_end|>a"

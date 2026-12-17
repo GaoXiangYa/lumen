@@ -29,6 +29,8 @@ if(NOT count EQUAL 3 OR NOT first EQUAL 1 OR NOT second EQUAL 0 OR
     message(FATAL_ERROR "Invalid benchmark report: ${report}")
 endif()
 
+bench(0 "flash_attn=off" deep.gguf -p 3 -n 1 -w 0 -r 1)
+bench(0 "\"flash_attn\":true" deep.gguf --flash-attn on -p 3 -n 1 -w 0 -r 1 -o json)
 bench(0 "prefill_ms" numeric.gguf -p 16 -n 0 -w 0 -r 1 -o json)
 if(report MATCHES "ttft_ms|tpot_ms|decode_tokens_per_s|ffn_ms")
     message(FATAL_ERROR "Unexpected metrics in prefill-only mode: ${report}")

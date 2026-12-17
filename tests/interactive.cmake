@@ -14,6 +14,7 @@ endfunction()
 
 dialogue(turns "\n/help\nx\ny\n/clear\nz\n/exit\nignored\n" 0 "bc\nbc\nbc\n" "history cleared"
     -m generation.gguf)
+dialogue(flash "x\n" 0 "bc\n" "" generation.gguf --flash-attn on)
 dialogue(initial "y\n" 0 "bc\nbc\n" "" generation.gguf -p x)
 dialogue(limit "x\n" 0 "b\n" "token limit" --model generation.gguf -n 1)
 # With -c 8 and a system prompt, the second turn exceeds the limit. /clear
