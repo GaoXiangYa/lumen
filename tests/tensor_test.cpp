@@ -1,9 +1,9 @@
-#include "core/device.hpp"
-#include "core/shape.hpp"
+#include "core/tensor_view.hpp"
 
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <vector>
 
 namespace lumen {
 namespace {
@@ -34,6 +34,43 @@ TEST(Shape, RejectsInvalidDimensionsAndOverflowBeforeAllocation) {
     EXPECT_THROW((void)Shape{max}.bytes<float>(), std::overflow_error);
     EXPECT_THROW((void)Shape{3}[1], std::out_of_range);
     EXPECT_THROW((void)Shape{3}.suffix(1), std::out_of_range);
+}
+
+template <typename V>
+concept HostAccessible = requires(V view) { view.span(); };
+
+TEST(TensorView, SlicesLeadingAxesAndReshapesWithoutCopying) {
+    std::array<float, 24> data{};
+    const TensorView<float> kv{std::span{data}, {3, 2, 4}};
+    const TensorView<const float> read = kv;
+    EXPECT_EQ(read.device, Device::cpu);
+    EXPECT_EQ(read.dtype, DType::f32);
+    auto head = kv.slice(2, 1);
+    EXPECT_EQ(head.shape(), Shape{4});
+    EXPECT_EQ(head.span().data(), data.data() + 20);
+    head.span()[2] = 17;
+    EXPECT_EQ(read.slice(2).slice(1).span()[2], 17.F);
+    EXPECT_EQ(read.reshape({6, 4}).slice(5).span()[2], 17.F);
+    EXPECT_EQ(read.reshape({1, 3, 2, 4}).slice(0, 2, 1).span()[2], 17.F);
+    static_assert(std::same_as<decltype(read.span()), std::span<const float>>);
+    static_assert(!std::convertible_to<TensorView<const float>, TensorView<float>>);
+    static_assert(!std::constructible_from<TensorView<float>, std::span<const float>, Shape>);
+    static_assert(!std::constructible_from<TensorView<const float>, std::vector<float>, Shape>);
+    using GpuView = TensorView<float, Device::cuda>;
+    static_assert(!HostAccessible<GpuView>);
+    static_assert(!std::constructible_from<GpuView, std::span<float>, Shape>);
+    static_assert(!std::convertible_to<GpuView, TensorView<const float>>);
+}
+
+TEST(TensorView, ChecksShapeAndEachIndexBeforeTakingASlice) {
+    const std::array<float, 12> data{};
+    const TensorView<const float> kv{std::span{data}, {2, 2, 3}};
+    EXPECT_THROW((void)(TensorView<const float>{std::span{data}, {2, 5}}), std::invalid_argument);
+    EXPECT_THROW((void)kv.reshape({2, 2}), std::invalid_argument);
+    EXPECT_THROW((void)kv.slice(2), std::out_of_range);
+    EXPECT_THROW((void)kv.slice(0, 2), std::out_of_range);
+    EXPECT_THROW((void)kv.slice(-1), std::out_of_range);
+    EXPECT_THROW((void)kv.slice(0, 0, 0), std::out_of_range);
 }
 } // namespace
 } // namespace lumen
