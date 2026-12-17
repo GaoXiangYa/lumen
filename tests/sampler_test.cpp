@@ -94,5 +94,61 @@ TEST(SamplingDistribution, RejectsInvalidOptionsAndScoresBeforeFiltering) {
     const std::array logits{1.F, -std::numeric_limits<float>::infinity()};
     EXPECT_THROW((void)sampling_distribution(logits, options), std::runtime_error);
 }
+TEST(SamplingDistribution, AppliesRelativeMinPBeforeNucleusFiltering) {
+    const std::array logits{std::log(4.F), std::log(2.F), 0.F};
+    SamplingOptions options{.temperature = 1, .min_p = 0.4};
+    const auto kept = sampling_distribution(logits, options);
+    ASSERT_EQ(kept.size(), 2U);
+    EXPECT_NEAR(kept[0].probability, 2. / 3., 1e-7);
+    EXPECT_NEAR(kept[1].probability, 1. / 3., 1e-7);
+    options.top_p = 0.6;
+    const auto nucleus = sampling_distribution(logits, options);
+    ASSERT_EQ(nucleus.size(), 1U);
+    EXPECT_EQ(nucleus[0].id, 0U);
+    EXPECT_EQ(nucleus[0].probability, 1.);
+    options.min_p = 1;
+    options.top_p = 1;
+    const auto tied = sampling_distribution(std::array{1.F, 2.F, 2.F}, options);
+    ASSERT_EQ(tied.size(), 2U);
+    EXPECT_EQ(tied[0].id, 1U);
+    EXPECT_EQ(tied[1].id, 2U);
+}
+
+TEST(SamplingDistribution, PenalizesEachDistinctIdOnceBeforeRanking) {
+    const std::array<TokenId, 3> history{0, 0, 1};
+    const std::array logits{4.F, -1.F, 1.5F, -1.5F};
+    SamplingOptions options{.temperature = 1, .top_k = 3, .repeat_penalty = 2};
+    // Adjusted scores are [2, -2, 1.5, -1.5]. ID 1 drops out of top-k.
+    const auto kept = sampling_distribution(logits, options, history);
+    ASSERT_EQ(kept.size(), 3U);
+    EXPECT_EQ(kept[0].id, 0U);
+    EXPECT_EQ(kept[1].id, 2U);
+    EXPECT_EQ(kept[2].id, 3U);
+    EXPECT_NEAR(kept[1].probability / kept[0].probability, std::exp(-0.5), 1e-12);
+    EXPECT_EQ(logits[0], 4.F);
+}
+
+TEST(SamplingDistribution, GreedyPenaltyUsesOnlyTheRequestedSuffix) {
+    const std::array<TokenId, 2> history{0, 2};
+    const std::array logits{4.F, 3.F, 1.F};
+    SamplingOptions options{.repeat_penalty = 2, .repeat_last_n = 1};
+    EXPECT_EQ(sampling_distribution(logits, options, history).front().id, 0U);
+    options.repeat_last_n = 0;
+    EXPECT_EQ(sampling_distribution(logits, options, history).front().id, 1U);
+    EXPECT_THROW((void)sampling_distribution(logits, options, std::array<TokenId, 1>{3}),
+                 std::out_of_range);
+}
+
+TEST(SamplingDistribution, RejectsInvalidRelativeThresholdsAndPenalties) {
+    for (double p : {-0.1, 1.1, std::numeric_limits<double>::quiet_NaN()}) {
+        EXPECT_THROW((SamplingOptions{.min_p = p}.validate()), std::invalid_argument);
+    }
+    for (float penalty : {0.F, -1.F, std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+        EXPECT_THROW((SamplingOptions{.repeat_penalty = penalty}.validate()),
+                     std::invalid_argument);
+    }
+}
+
 } // namespace
 } // namespace lumen::test

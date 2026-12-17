@@ -19,11 +19,15 @@ void check_vocabulary(std::span<const float> logits) {
     }
 }
 
-auto checked_score(float score, std::size_t id) -> double {
+auto checked_score(float score, std::size_t id) -> float {
     if (!std::isfinite(score)) {
         throw std::runtime_error("non-finite logit at token ID " + std::to_string(id));
     }
     return score;
+}
+
+auto recent(std::span<const TokenId> history, std::size_t limit) -> std::span<const TokenId> {
+    return limit && history.size() > limit ? history.last(limit) : history;
 }
 
 struct RankedToken {
@@ -39,6 +43,12 @@ void SamplingOptions::validate() const {
     if (!(top_p > 0 && top_p <= 1)) {
         throw std::invalid_argument("top-p must be in (0, 1]");
     }
+    if (!(min_p >= 0 && min_p <= 1)) {
+        throw std::invalid_argument("min-p must be in [0, 1]");
+    }
+    if (!std::isfinite(repeat_penalty) || repeat_penalty <= 0) {
+        throw std::invalid_argument("repeat-penalty must be finite and positive");
+    }
 }
 
 auto greedy_sample(std::span<const float> logits) -> TokenId {
@@ -52,10 +62,10 @@ auto greedy_sample(std::span<const float> logits) -> TokenId {
     return static_cast<TokenId>(best);
 }
 
-auto sampling_distribution(std::span<const float> logits,
-                           const SamplingOptions& options) -> std::vector<Candidate> {
+auto sampling_distribution(std::span<const float> logits, const SamplingOptions& options,
+                           std::span<const TokenId> history) -> std::vector<Candidate> {
     options.validate();
-    if (options.temperature == 0) {
+    if (options.temperature == 0 && options.repeat_penalty == 1) {
         return {{greedy_sample(logits), 1}};
     }
 
@@ -65,6 +75,24 @@ auto sampling_distribution(std::span<const float> logits,
     for (std::size_t i = 0; i < logits.size(); ++i) {
         ranked.push_back({static_cast<TokenId>(i), checked_score(logits[i], i)});
     }
+    if (options.repeat_penalty != 1) {
+        for (const auto id : recent(history, options.repeat_last_n)) {
+            if (id >= logits.size()) {
+                throw std::out_of_range("history token ID " + std::to_string(id) +
+                                        " outside vocabulary");
+            }
+            // Always read the original score. Repeated IDs then receive the
+            // same adjustment once, and diagnostics can still read raw logits.
+            const double score = logits[id];
+            ranked[id].score =
+                score < 0 ? score * options.repeat_penalty : score / options.repeat_penalty;
+        }
+    }
+    if (options.temperature == 0) {
+        const auto best = std::ranges::max_element(ranked, {}, &RankedToken::score);
+        return {{best->id, 1}};
+    }
+
     const auto higher = [](RankedToken a, RankedToken b) {
         return a.score == b.score ? a.id < b.id : a.score > b.score;
     };
@@ -84,6 +112,10 @@ auto sampling_distribution(std::span<const float> logits,
     double total = 0;
     for (const auto& token : ranked) {
         const auto weight = std::exp((token.score - maximum) / options.temperature);
+        // The largest weight is one, so the ratio to it is already available.
+        if (weight < options.min_p) {
+            break;
+        }
         candidates.push_back({token.id, weight});
         total += weight;
     }
@@ -105,16 +137,41 @@ auto sampling_distribution(std::span<const float> logits,
     return candidates;
 }
 
-RequestSampler::RequestSampler(const SamplingOptions& options) : options_{options} {
+RequestSampler::RequestSampler(const SamplingOptions& options, std::span<const TokenId> prompt)
+    : options_{options} {
     options_.validate();
+    if (options_.repeat_penalty != 1) {
+        const auto tail = recent(prompt, options_.repeat_last_n);
+        history_.assign(tail.begin(), tail.end());
+    }
+}
+
+void RequestSampler::remember(TokenId id) {
+    // The penalty depends on membership, not order. Overwrite the oldest ID
+    // without shifting the window after every token.
+    const auto limit = options_.repeat_last_n;
+    if (limit && history_.size() == limit) {
+        history_[oldest_] = id;
+        oldest_ = (oldest_ + 1) % limit;
+    } else {
+        history_.push_back(id);
+    }
 }
 
 auto RequestSampler::sample(std::span<const float> logits) -> TokenId {
-    if (options_.temperature == 0) {
+    if (options_.temperature == 0 && options_.repeat_penalty == 1) {
         return greedy_sample(logits);
     }
 
-    const auto candidates = sampling_distribution(logits, options_);
+    const auto candidates = sampling_distribution(logits, options_, history_);
+    const auto id = options_.temperature == 0 ? candidates.front().id : draw(candidates);
+    if (options_.repeat_penalty != 1) {
+        remember(id);
+    }
+    return id;
+}
+
+auto RequestSampler::draw(std::span<const Candidate> candidates) -> TokenId {
     if (!random_) {
         random_.emplace(options_.seed ? *options_.seed : std::random_device{}());
     }

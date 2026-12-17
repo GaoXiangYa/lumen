@@ -12,7 +12,7 @@ namespace {
 struct Calls {
     int created{}, destroyed{}, prefills{};
     std::vector<TokenId> steps;
-    bool uniform = false;
+    std::vector<float> fixed_logits;
     bool short_logits = false;
     bool skip_prefill = false;
     bool fail_step = false;
@@ -37,8 +37,8 @@ class TestSequence final : public BackendSequence {
         }
     }
     auto logits() const -> std::vector<float> override {
-        if (calls_.uniform) {
-            return {0.F, 0.F, 0.F};
+        if (!calls_.fixed_logits.empty()) {
+            return calls_.fixed_logits;
         }
         if (calls_.short_logits) {
             return {1.F};
@@ -143,7 +143,7 @@ TEST(Backend, ValidatesRequestsBeforeAllocatingASequence) {
 
 TEST(Backend, ReplaysSeededRequestsAfterInterleavingAndCancellation) {
     Calls calls;
-    calls.uniform = true;
+    calls.fixed_logits = {0.F, 0.F, 0.F};
     auto backend = std::make_unique<TestBackend>(calls);
     backend->metadata.eos_id.reset();
     Engine engine{std::move(backend)};
@@ -171,7 +171,7 @@ TEST(Backend, ReplaysSeededRequestsAfterInterleavingAndCancellation) {
 
 TEST(Backend, StochasticEosIsObservedButNeverEmittedOrFedBack) {
     Calls calls;
-    calls.uniform = true;
+    calls.fixed_logits = {0.F, 0.F, 0.F};
     Engine engine{std::make_unique<TestBackend>(calls)};
     GenerationOptions options;
     options.sampling = {1, 0, 1, 42};
@@ -187,6 +187,29 @@ TEST(Backend, StochasticEosIsObservedButNeverEmittedOrFedBack) {
     EXPECT_EQ(result.stop_reason, StopReason::eos);
     EXPECT_EQ(decisions, 1);
     EXPECT_EQ(calls.steps, (std::vector<TokenId>{0, 1}));
+}
+
+TEST(Backend, RepeatWindowRollsFromPromptIntoGenerationAndResetsPerRequest) {
+    Calls calls;
+    calls.fixed_logits = {4.F, 3.F, 2.5F};
+    auto backend = std::make_unique<TestBackend>(calls);
+    backend->metadata.eos_id.reset();
+    Engine engine{std::move(backend)};
+    GenerationOptions options;
+    options.max_new_tokens = 5;
+    options.sampling = {.repeat_penalty = 2, .repeat_last_n = 2};
+    options.on_logits = [&](auto, auto scores) {
+        EXPECT_EQ(std::vector<float>(scores.begin(), scores.end()), calls.fixed_logits);
+    };
+    const std::vector<TokenId> rotating{2, 0, 1, 2, 0};
+    EXPECT_EQ(engine.generate(prompt, options).tokens, rotating);
+    options.sampling.repeat_last_n = 0;
+    EXPECT_EQ(engine.generate(prompt, options).tokens, (std::vector<TokenId>{2, 0, 0, 0, 0}));
+    options.sampling.repeat_last_n = 2;
+    options.sampling.temperature = 1;
+    options.sampling.min_p = 1;
+    options.sampling.seed = 42;
+    EXPECT_EQ(engine.generate(prompt, options).tokens, rotating);
 }
 
 TEST(Backend, ValidatesSamplingEvenWithoutGenerationBudget) {

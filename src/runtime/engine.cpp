@@ -41,7 +41,7 @@ auto Engine::generate(std::span<const TokenId> prompt,
         }
     }
 
-    RequestSampler sampler{options.sampling};
+    RequestSampler sampler{options.sampling, prompt};
     const auto remaining = context - prompt.size();
     const auto limit = std::min(options.max_new_tokens, remaining);
     const auto reason =

@@ -16,6 +16,10 @@ struct SamplingOptions {
     double top_p = 1;
     std::optional<std::uint64_t> seed{}; // Empty uses fresh entropy for stochastic sampling.
 
+    double min_p = 0;               // Relative to the most likely token, before top-p.
+    float repeat_penalty = 1;       // Apply once per distinct ID, including prompt tokens.
+    std::size_t repeat_last_n = 64; // Zero includes all history.
+
     void validate() const;
 };
 
@@ -28,7 +32,8 @@ struct Candidate {
 [[nodiscard]] auto greedy_sample(std::span<const float> logits) -> TokenId;
 
 // Return normalized probabilities in descending score order, breaking ties by ID.
-[[nodiscard]] auto sampling_distribution(std::span<const float> logits,
-                                         const SamplingOptions& options) -> std::vector<Candidate>;
+[[nodiscard]] auto
+sampling_distribution(std::span<const float> logits, const SamplingOptions& options,
+                      std::span<const TokenId> history = {}) -> std::vector<Candidate>;
 
 } // namespace lumen

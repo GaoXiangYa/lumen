@@ -308,18 +308,25 @@ cmake --build build-custom-backend --parallel
 | --- | --- | --- |
 | `--temperature T` | 0 | 非负有限值。0 直接选择最高分，正数控制分布的平缓程度。`--greedy` 与正温度互斥 |
 | `--top-k K` | 0 | 取分数最高的 K 项。同分时小 ID 优先。0 或大于词表大小时保留全部 |
-| `--top-p P` | 1 | 在 Top-K 之后保留累计概率首次达到 P 的最短前缀，再归一化。范围为 `(0, 1]` |
+| `--min-p P` | 0 | 相对于最高概率的下限。取值为 `[0, 1]`，1 只保留并列最高项 |
+| `--top-p P` | 1 | 在 Top-K 和 Min-P 之后保留累计概率首次达到 P 的最短前缀，再归一化。范围为 `(0, 1]` |
+| `--repeat-penalty R` | 1 | 正有限值。大于 1 时抑制重复，小于 1 时鼓励重复，1 关闭 |
+| `--repeat-last-n N` | 64 | 查看最近 N 个 ID，包含提示词与本轮已生成内容。0 使用全部历史 |
 | `--seed N` | 未指定 | 无符号 64 位整数，0 也有效。未指定时随机采样从系统获取种子 |
+
+先做重复惩罚。窗口中同一 ID 只调整一次，非负分数除以 R，负分数乘以 R。例如 R 为 2 时，4 变成 2，−1 变成 −2。温度为 0 时直接取调整后的最高分。正温度下依次执行 Top-K、温度缩放与 softmax、Min-P、Top-P，再从归一化分布抽样。若最大概率为 0.4，Min-P 为 0.1，则低于 0.04 的候选会被移除。原始 logits 始终保留给诊断回调。
 
 C++ 调用方通过 [GenerationOptions](include/lumen/engine.hpp) 配置同一组参数。每次 `generate` 都有独立的随机数状态，包括交互程序的每一轮。相同实现、输入、参数和种子可复现，后端数值差异可能改变采样结果。
 
 ```cpp
 lumen::GenerationOptions options;
 options.sampling = {.temperature = 0.8, .top_k = 40, .top_p = 0.95, .seed = 42};
+options.sampling.min_p = 0.05;
+options.sampling.repeat_penalty = 1.1F;
 const auto result = engine.generate(prompt, options);
 ```
 
-想单独观察候选概率，可以调用 [sampling_distribution](include/lumen/sampler.hpp)。它只计算分布，不消耗随机数。对照[手算示例](ROADMAP.md#m34-采样系统)和[单元测试](tests/sampler_test.cpp)可检查过滤顺序。
+想单独观察候选概率，可以调用 [sampling_distribution](include/lumen/sampler.hpp)。它只计算分布，不消耗随机数。启用重复惩罚时，将按时间顺序排列的历史 ID 作为第三个参数传入。对照[手算示例](ROADMAP.md#m34-采样系统)和[单元测试](tests/sampler_test.cpp)可检查过滤顺序。
 
 ### 0.8B 半精度权重与对照测试
 
@@ -354,6 +361,7 @@ done
 使用 [llama.cpp 781dbc5ac](https://github.com/ggml-org/llama.cpp/commit/781dbc5ac98921dbdb5e5b2ec5b7a50960e937d4) 离线生成参考值。CPU 4 线程，FP32 KV，上下文 512，关闭 Flash Attention，逐个输入 ID。提示词为 `114033,134780,96948`，随后两端都输入参考端贪心选出的 ID。
 
 - 对每份文件分别比较了 34 个位置上各 248,320 个 logits。每个位置的贪心 ID 和 Top-5 集合都与对应参考值相同，独立生成的 32 个新 token 也逐项一致。这组结论仅适用于上述样本与输入。
+- `DefaultAndTopOneMatchGreedyContinuation` 检查默认参数和正温度 Top-K=1 在同一个提示词下是否生成参考的前 5 个 ID。
 - `FullDecoderOnFixedGreedyHistory` 保留前 5 次生成决策的对照数据。每步校验贪心 ID、Top-5 集合，以及这 5 个 ID、ID 0 和 EOS 的原始分数，抽样分数的绝对容差为 0.05。
 
 ## 第一个可用版本
@@ -457,7 +465,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ## 交付路线与验收
 
-详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，先完善采样，再实现跨轮会话复用。同步积累正确性用例，单卡 CUDA 从小张量对照开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
+详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，下一阶段实现跨轮会话复用。同步积累正确性用例，单卡 CUDA 从小张量对照开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
 
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
@@ -468,7 +476,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮流式 `lumen-cli`、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
 | M3.2 · CPU 性能基准（已完成） | `lumen-bench`、预热与重复测量、分阶段计时、表格和 JSON 报告 | 验证统计公式、重置与边界条件。对照两种半精度权重下单线程、多线程与普通生成的输出 ID |
 | M3.3 · 后端抽象（已完成） | 可注入的 `Backend`、独立请求序列、`lumen::runtime` 和外部 CMake 示例 | 不依赖 GGUF 即可运行自定义后端。对照默认与显式 CPU 入口，验证预填充、取消、流式回调和错误恢复 |
-| M3.4 · 采样系统（进行中） | [采样模块](include/lumen/sampler.hpp)支持贪心、Temperature、Top-K、Top-P 和随机种子。后续补充 Min-P 和重复惩罚 | 手算候选分布，检查固定种子复现和默认贪心回归 |
+| M3.4 · 采样系统（已实现） | [采样模块](include/lumen/sampler.hpp)支持贪心、Temperature、Top-K、Top-P、Min-P、重复惩罚和随机种子 | 手算候选分布，检查固定种子复现和默认贪心回归 |
 | M3.5 · 会话管理 | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
 | M3.6 · 正确性评估 | 固定历史和参考版本，逐步比较不同后端与精度 | 报告误差、首个差异位置与候选 ID，验证异常可检出 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |

@@ -67,6 +67,13 @@ cli_test(generate_ids 0 "stdout=65,66\n;prompt=64;position=1 top: 65=;stop=eos p
 cli_test(sample_ids 0 "stdout=2,2,1,0\n;position=1 top: 1=6.11;stop=max_new_tokens"
     generate numeric.gguf --ids 0 --max-new-tokens 4 --temperature 10 --top-k 2 --top-p 0.95 --seed 42 --show-top 3)
 cli_test(sample_zero 0 "stdout=65,66\n" generate generation.gguf --ids 64 --temperature 0 --top-k 0 --top-p 1 --seed 0)
+cli_test(sample_penalty 0 "stdout=2,1\n;position=2 top: 1=6.11"
+    generate numeric.gguf --ids 1,0 --max-new-tokens 2 --repeat-penalty 5 --repeat-last-n 2 --show-top 1)
+cli_test(sample_min_p 0 "stdout=1,0\n"
+    generate numeric.gguf --ids 1,0 --max-new-tokens 2 --repeat-penalty 5 --repeat-last-n 1 --temperature 10 --min-p 1 --seed 42)
+cli_test(sample_bad_min_p 2 "min-p must" generate numeric.gguf --ids 0 --min-p 1.1)
+cli_test(sample_bad_penalty 2 "repeat-penalty must" generate numeric.gguf --ids 0 --repeat-penalty 0)
+cli_test(sample_bad_window 2 "invalid value for --repeat-last-n" generate numeric.gguf --ids 0 --repeat-last-n -1)
 cli_test(sample_conflict 2 "--greedy conflicts" generate numeric.gguf --ids 0 --temperature 1 --greedy)
 cli_test(sample_negative 2 "temperature must" generate numeric.gguf --ids 0 --temperature -1)
 cli_test(sample_nan 2 "invalid value for --temperature" generate numeric.gguf --ids 0 --temperature nan)

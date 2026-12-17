@@ -27,6 +27,8 @@ template <class T> auto parse_number(std::string_view text, const char* message)
 
 inline constexpr std::string_view sampling_usage =
     "  Sampling: [--greedy] [--temperature T] [--top-k K] [--top-p P] [--seed N]\n"
+    "            [--min-p P] [--repeat-penalty R] [--repeat-last-n N]\n"
+    "  Min-p 0 and penalty 1 disable filtering and penalties. History defaults to 64 (0 = all).\n"
     "  Temperature 0 (default) is greedy. Use T > 0 for sampling. K=0 and P=1 disable filters.\n";
 
 // Keep explicit zeros distinct from omitted flags when checking duplicates.
@@ -46,6 +48,12 @@ class SamplingArgs {
             set(top_k_, flag, value);
         } else if (flag == "--top-p") {
             set(top_p_, flag, value);
+        } else if (flag == "--min-p") {
+            set(min_p_, flag, value);
+        } else if (flag == "--repeat-penalty") {
+            set(repeat_penalty_, flag, value);
+        } else if (flag == "--repeat-last-n") {
+            set(repeat_last_n_, flag, value);
         } else if (flag == "--seed") {
             set(seed_, flag, value);
         } else {
@@ -60,6 +68,9 @@ class SamplingArgs {
         result.top_k = top_k_.value_or(result.top_k);
         result.top_p = top_p_.value_or(result.top_p);
         result.seed = seed_;
+        result.min_p = min_p_.value_or(result.min_p);
+        result.repeat_penalty = repeat_penalty_.value_or(result.repeat_penalty);
+        result.repeat_last_n = repeat_last_n_.value_or(result.repeat_last_n);
         try {
             result.validate();
         } catch (const std::invalid_argument& error) {
@@ -82,8 +93,9 @@ class SamplingArgs {
     }
 
     bool greedy_ = false;
-    std::optional<double> temperature_, top_p_;
-    std::optional<std::size_t> top_k_;
+    std::optional<double> temperature_, top_p_, min_p_;
+    std::optional<std::size_t> top_k_, repeat_last_n_;
+    std::optional<float> repeat_penalty_;
     std::optional<std::uint64_t> seed_;
 };
 
