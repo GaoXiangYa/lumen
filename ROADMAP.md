@@ -1,6 +1,6 @@
 # Lumen 开发计划
 
-**M3.6 正确性评估已实现**，下一步是 **M4.1 单卡 CUDA 算子**。先用小张量验证设备缓冲区、RMSNorm 和 cuBLAS 矩阵乘，再扩展至有状态算子。
+**M3.7 基础张量与内存抽象已实现**，下一步是 **M4.1 单卡 CUDA 算子**。先用小张量验证设备缓冲区、RMSNorm 和 cuBLAS 矩阵乘，再扩展至有状态算子。
 
 范围限定为 C++20、GGUF、CPU 与单卡 CUDA。先用 Qwen3.5 Dense 0.8B 文本主干讲清推理流程，再依次验证 2B、4B、9B。27B、多卡与 HTTP 服务不排期。
 
@@ -10,6 +10,7 @@
 - M3.3 通过 [Backend 和 BackendSequence](include/lumen/backend.hpp) 分离模型与请求状态。默认实现为 CPU，另有[独立 C++ 接入示例](examples/custom-backend/main.cpp)。
 - M3.4 支持请求级采样。M3.5 支持[跨轮复用与完整重放](README.md#m35-实验观察跨轮复用)，通过 `lumen-cli --show-reuse` 观察预填充量。
 - M3.6 支持[固定历史与独立生成对照](eval/README.md)，已记录 0.8B BF16 和 F16 的独立 CPU 基线。
+- M3.7 引入 [Tensor 和 TensorView](src/core/tensor.hpp)，CPU 投影和两类注意力已使用显式形状。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序
@@ -57,6 +58,16 @@ ctest --test-dir build-runtime --output-on-failure
 
 - [GoogleTest](tests/evaluation_test.cpp) 与 [CLI 回归](tests/evaluation.cmake)用微型模型验证分数与隐藏向量扰动、历史分叉、停止条件和错误哈希。默认构建和测试无需真实权重或 llama.cpp。
 - [0.8B 实测](eval/README.md#08b-实测)中，两份新 GGUF 各通过 8 项整模回归。32 步全词表对照中 F16 通过。BF16 的 Top-5 首次在位置 10 不同，位置 12 贪心分叉，重复实验复现了该差异。保留严格的候选判据，跨实现逐层定位仍待补充。
+
+### M3.7 基础张量与内存抽象（已实现）
+
+| 步骤 | 实现与验收 |
+| --- | --- |
+| M3.7.1 | [Shape](src/core/shape.hpp)、[DType](src/core/dtype.hpp) 和 [Device](src/core/device.hpp)。限制为连续 1～4 维，检查非法形状及大小溢出 |
+| M3.7.2 | [TensorView](src/core/tensor_view.hpp) 提供前缀切片、reshape 和只读转换。设备视图不开放主机访问 |
+| M3.7.3 | [CPU Buffer](src/core/buffer.hpp) 和 [Tensor](src/core/tensor.hpp) 使用独占所有权。通过[单元测试](tests/tensor_test.cpp)验证移动、显式复制与借用约束 |
+| M3.7.4 | 解码层投影保留矩阵行列，KV 按位置和头访问，DeltaNet 按头和矩阵行更新。保留单维 CPU 算子与现有后端接口 |
+| M3.7.5 | [零容差回归](eval/README.md#m37-重构回归)覆盖两种精度的 32 步全词表、24 层隐藏向量、生成 ID 与停止原因 |
 
 ## 后端与模型扩展
 

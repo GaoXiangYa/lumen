@@ -390,6 +390,41 @@ printf '/thinking on\nx\n/thinking off\ny\n' | ./build/lumen-cli build/tests/ses
 
 使用 `./build/lumen-eval check "$model" --qwen35 --threads 4` 可运行内置的五步抽样对照。完整的 [M3.6 实验说明](eval/README.md)提供独立 llama.cpp 导出命令、参考哈希和报告解读。本次新转出的 0.8B 两份文件均通过五步抽样。32 步全词表对照中，F16 通过，BF16 在位置 10 的 Top-5 集合和位置 12 的贪心 ID 上出现差异。
 
+### M3.7 实验：从一块内存读取一个注意力头
+
+[Tensor](src/core/tensor.hpp) 通过 [Buffer](src/core/buffer.hpp) 独占连续内存。把 [TensorView](src/core/tensor_view.hpp) 传给算子时，只复制指针和形状。下面用 3 个位置、每个位置 2 个头、每个头 4 个特征演示下标含义。在项目根目录运行以下示例只需要 C++20 编译器。
+
+```sh
+mkdir -p build
+c++ -std=c++20 -Isrc -x c++ -o build/tensor-demo - <<'CPP'
+#include "core/tensor.hpp"
+#include <iostream>
+
+int main() {
+    lumen::Tensor<float> keys{{3, 2, 4}};
+    auto head = keys.view().slice(2, 1);
+    head.span()[2] = 17.F;
+
+    const auto rows = keys.view().reshape({6, 4});
+    std::cout << rows.slice(5).span()[2] << ' ' << keys.view().span()[22] << '\n';
+}
+CPP
+./build/tensor-demo
+```
+
+预期输出为 `17 17`。三个索引从 0 开始，元素偏移量是 `(2 * 2 + 1) * 4 + 2 = 22`。切片和 reshape 都借用原存储。需要独立副本时用 `clone(keys)`，已有同形状目标时用 `copy(destination, keys)`。
+
+| 阅读入口 | 形状和生命周期 |
+| --- | --- |
+| [Shape](src/core/shape.hpp) | 1～4 维，正整数维度，行优先连续存储。检查元素数与字节数溢出。切片只能固定前缀轴，至少保留一维 |
+| [投影权重](src/models/qwen35/decoder.cpp) | GGUF 的 `[输入, 输出]` 在内存中按 `[输出, 输入]` 解释，每行对应一个输出通道。合并多个投影时顺序追加整行，无需转置数据 |
+| [全注意力](src/models/qwen35/full_attention.cpp) | KV 的形状为 `[位置, KV 头, 特征]`。底层向量按需增长，每次追加完成后重新创建视图，避免扩容使指针失效 |
+| [DeltaNet](src/models/qwen35/delta_net.cpp) | 递推矩阵为 `[V 头, K 特征, V 特征]`。先按 V 头切出矩阵，再按 K 特征取行。卷积核宽度为 1 时，历史向量保持为空 |
+
+类型参数决定元素编码和设备。CPU 使用 `TensorView<const float>` 读权重，使用 `TensorView<float>` 写状态。一维 CPU 算子继续使用 `std::span`。`Float16` 和 `BFloat16` 分别保存两种 16 位编码，现有 GGUF 解码和 FP32 累加规则保持不变。`Device::cuda` 目前只定义类型边界，设备视图没有主机 `span()` 接口。设备分配与传输留给 M4.1。
+
+运行 `ctest --test-dir build -R '^(Shape|TensorView|Tensor|CpuOps|FullAttention|DeltaNet)\.' --output-on-failure` 可验证边界条件与手算样例。重构前后还做了 [0.8B 零容差对照](eval/README.md#m37-重构回归)。
+
 ### 0.8B 半精度权重与对照测试
 
 [WeightReader](src/io/weight_reader.cpp) 读取每个张量的类型。GGUF 的 `f16` 表示 IEEE FP16。嵌入、解码层与低内存投影按最多 16,384 个元素分块将半精度转换到 FP32，F32 张量直接读取。启用半精度投影缓存时保留原始 16 位数据，在计算时转换。CPU 运算与 KV 缓存仍使用 FP32。
@@ -542,6 +577,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.4 · 采样系统（已实现） | [采样模块](include/lumen/sampler.hpp)支持贪心、Temperature、Top-K、Top-P、Min-P、重复惩罚和随机种子 | 手算候选分布，检查固定种子复现和默认贪心回归 |
 | M3.5 · 会话管理（已实现） | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
 | M3.6 · 正确性评估（已实现） | [固定历史回放和独立生成](eval/README.md)，按模型哈希匹配参考 | 对比全词表、Top-K、贪心 ID 和停止原因。通过人为扰动验证位置和层号 |
+| M3.7 · 基础张量与内存（已实现） | [连续张量与零拷贝视图](src/core/tensor.hpp)，迁移 CPU 投影、KV 与 DeltaNet | 检查形状、借用和越界。两份 0.8B 权重重构前后逐层与全词表零容差回归通过 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先用 0.8B Q4_1 验证，再支持 Q8_0、Q4_0 与 Q4_K_M 所需的混合编码 | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。量化读取可在 M4 前独立开展 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |

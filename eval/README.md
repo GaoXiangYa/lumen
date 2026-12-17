@@ -88,3 +88,23 @@ Lumen `8a29841`，Ryzen 7 7700，GCC 13.3，Release。两端均用 CPU 4 线程�
 | F16 | 0.02 | 0.00812101 | 1055.59 | 32/32 | 32/32 | 32 个 ID 一致 |
 
 **BF16 全词表对照未通过。** 位置 10 的第五名在参考端为 98128，Lumen 为 198。位置 12 的前两名在参考端为 111071 和 112395，分数分别为 14.496094 和 14.491675。Lumen 给这两个 ID 的分数分别为 14.497816 和 14.507683，第一名发生变化。独立重复导出与检查得到相同结果。现有跨实现数据不能确定首个产生差异的层。后续验证 CUDA 时，应分别记录同文件的 Lumen CPU 对照和外部参考对照。
+
+## M3.7 重构回归
+
+用重构前的 Lumen CPU 版本 `a4c7be6` 记录快照，再用迁移投影、KV 和 DeltaNet 后的 `c453580` 检查。使用上表的两份 GGUF，GCC 13.3，Release，CPU 4 线程。把 `before` 和 `after` 分别设为两个版本的 `lumen-eval` 路径，`model_dir` 设为模型目录。在项目根目录运行以下命令。
+
+```sh
+(
+set -e
+mkdir -p build
+for fmt in BF16 F16; do
+    model="$model_dir/Qwen3.5-0.8B-$fmt.gguf"
+    "$before" record "$model" --ids 114033,134780,96948 --context 512 \
+        --max-new-tokens 32 --top-k 5 --layers --threads 4 > "build/$fmt.before.json"
+    "$after" check "$model" "build/$fmt.before.json" --atol 0 --rtol 0 \
+        --threads 4 > "build/$fmt.report.json"
+done
+)
+```
+
+每份文件比较 7,946,240 个 logits 和 768 份隐藏向量（32 步 × 24 层）。两份文件的 logits 最大绝对误差和最大相对误差均为 0，所有隐藏向量逐元素相等，Top-5 集合和贪心 ID 全部一致。独立生成均在 32 个新 token 后达到上限，生成序列与各自快照相同。该实验只验证 Lumen CPU 重构前后的行为。前节中 BF16 相对 llama.cpp 的分叉依然存在。
