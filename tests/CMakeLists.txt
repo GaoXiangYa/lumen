@@ -20,7 +20,9 @@ if(LUMEN_TOKENIZER)
     target_sources(lumen_tests PRIVATE byte_bpe_test.cpp tokenizer_test.cpp)
 endif()
 if(LUMEN_CHAT)
-    target_sources(lumen_tests PRIVATE chat_template_test.cpp)
+    target_sources(lumen_tests PRIVATE chat_template_test.cpp utf8_stream_test.cpp)
+    target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps")
+    target_link_libraries(lumen_tests PRIVATE ICU::uc)
 endif()
 gtest_discover_tests(lumen_tests PROPERTIES LABELS unit)
 
@@ -81,6 +83,10 @@ if(LUMEN_TOKENIZER)
 endif()
 
 if(LUMEN_CHAT)
+    add_test(NAME interactive COMMAND ${CMAKE_COMMAND}
+        "-DCLI=$<TARGET_FILE:lumen-cli>" -P "${CMAKE_CURRENT_SOURCE_DIR}/interactive.cmake")
+    set_tests_properties(interactive PROPERTIES FIXTURES_REQUIRED models LABELS cli)
+
     cli_test(chat 0 "stdout=bc;prompt=87,261,64;stop=eos position=5"
         chat generation.gguf --prompt x --thinking auto --show-top 1)
     cli_test(chat_system 0 "stdout=bc;s<|im_end|>x<|im_end|><think>a;prompt=82,261,87,261,262,64"

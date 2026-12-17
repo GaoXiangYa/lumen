@@ -64,6 +64,9 @@ if(LUMEN_CHAT)
     target_include_directories(lumen_core SYSTEM PRIVATE
         third_party/minja/include third_party/json/single_include)
     target_compile_definitions(lumen_core PUBLIC LUMEN_CHAT=1)
+
+    add_executable(lumen-cli apps/lumen-cli.cpp)
+    target_link_libraries(lumen-cli PRIVATE lumen_core ICU::uc)
 endif()
 
 add_executable(lumen apps/lumen.cpp)

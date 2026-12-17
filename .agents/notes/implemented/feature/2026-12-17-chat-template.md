@@ -14,6 +14,10 @@ Minja 与 nlohmann/json 的版本由 Git 子模块固定。它们只在实现内
 
 `chat` 命令把一条用户消息和可选的系统消息交给模板，复用 `generate` 的采样与停止逻辑。只有显式给出 `--show-prompt` 才把提示词写入标准错误，避免污染管道中的回答。多轮历史由 C++ 调用方维护。
 
+`lumen-cli` 在单个进程中复用模型、模板和分词器。它将本轮输入追加到临时消息列表，渲染完整历史后交给引擎。完成后才保存这一对消息。Ctrl+C 取消或渲染失败时，下一轮仍使用原来的历史。`/clear` 只移除对话，保留系统消息和思考选项。
+
+引擎把非 EOS 的 ID 逐个交给应用。字节级 BPE 的单个 ID 可能只包含半个字符，直接逐 ID 转换为 UTF-8 会引入替代符。`Utf8Stream` 只暂存未完成的字符后缀，完整部分立即刷新到标准输出。截断产生的末尾残片随本轮销毁，不会进入下一轮。
+
 ## Alternatives considered
 
 - 手写 ChatML 拼接可以减少构建依赖，但每次模型调整默认思考段、空白或多轮历史处理时都要修改引擎。
@@ -22,8 +26,10 @@ Minja 与 nlohmann/json 的版本由 Git 子模块固定。它们只在实现内
 
 ## Consequences
 
+完整历史重新渲染能遵守模板清理旧思考段的规则，代价是每轮都要重新预填充。直接把上一轮的 KV 和递推状态接在新消息前会隐含一个假设，即两次渲染的 token 前缀完全相同。若后续引入前缀复用，需先核对 token 序列，并同步处理两种状态。
+
 固定依赖便于复现，但克隆后需要初始化子模块。Minja 只覆盖部分 Jinja 语法，模板须来自可信来源。GGUF 模式按词表拒绝 system、user 正文中的控制和用户定义标记，因此也限制了对这些字面串的讨论。助手历史可以包含思考标记，只接受可信历史。显式源码构造没有词表，输入检查由调用者负责。若要允许普通用户原样引用控制标记，应重新评估带输入来源标记的渲染方案。
 
 ## Testing
 
-`ctest --test-dir build -R 'ChatTemplate|RendersGguf|chat' --output-on-failure` 覆盖三态参数、上下文隔离、保留标记、CLI 输出与失败路径。配置 `LUMEN_TEST_MODEL` 时还用 0.8B BF16 的原始模板对照 Jinja2 字节结果和 Hugging Face 的 13 个输入 ID，检查历史思考段的剔除。工具调用和多模态不在验证范围内。
+`ctest --test-dir build -R 'ChatTemplate|RendersGguf|chat|interactive|Utf8Stream|Engine' --output-on-failure` 覆盖三态参数、上下文隔离、保留标记、逐 token 时序、跨 token 字符、CLI 多轮历史与失败恢复。配置 `LUMEN_TEST_MODEL` 时还用 0.8B BF16 的原始模板对照 Jinja2 字节结果和 Hugging Face 的 13 个输入 ID，检查历史思考段的剔除。工具调用和多模态不在验证范围内。

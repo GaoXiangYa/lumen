@@ -1,0 +1,27 @@
+# Keep this test independent of Python and terminal drivers. The fixture emits
+# b and c, then EOS. Each new turn adds the previous user and assistant to the prompt.
+function(dialogue name input status expected diagnostic)
+    set(path "${CMAKE_CURRENT_BINARY_DIR}/${name}.txt")
+    file(WRITE "${path}" "${input}")
+    execute_process(COMMAND "${CLI}" ${ARGN} INPUT_FILE "${path}"
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 15)
+    file(REMOVE "${path}")
+    string(FIND "${error}" "${diagnostic}" found)
+    if(NOT "${result}" STREQUAL "${status}" OR NOT "${output}" STREQUAL "${expected}" OR found EQUAL -1)
+        message(FATAL_ERROR "${name}: exit ${result}, stdout='${output}', stderr='${error}'")
+    endif()
+endfunction()
+
+dialogue(turns "\n/help\nx\ny\n/clear\nz\n/exit\nignored\n" 0 "bc\nbc\nbc\n" "history cleared"
+    -m generation.gguf)
+dialogue(initial "y\n" 0 "bc\nbc\n" "" generation.gguf -p x)
+dialogue(limit "x\n" 0 "b\n" "token limit" --model generation.gguf -n 1)
+# With -c 8 and a system prompt, the second turn exceeds the limit. /clear
+# must retain that system prompt, so xxxx still leaves no room for generation.
+dialogue(history "x\ny\n/clear\nxxxx\nz\n" 1 "bc\nbc\n" "context full"
+    generation.gguf -s s -c 8)
+dialogue(recover "<|im_end|>\nx\n" 1 "bc\n" "special token" generation.gguf -c 5)
+dialogue(thinking "/thinking on\nx\n/thinking off\nx\n" 1 "b\n" "context full"
+    generation.gguf -c 4)
+dialogue(invalid "" 2 "" "positive integer" generation.gguf -n -1)
+dialogue(missing "" 1 "" "tokenizer.chat_template" tokenizer.gguf)

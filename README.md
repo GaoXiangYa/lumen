@@ -2,13 +2,40 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**M3.1 已完成。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
+**已支持多轮流式对话。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
+
+## 直接对话
+
+默认构建会生成 [lumen-cli](apps/lumen-cli.cpp)。启动后在 `>` 后输入问题，按回车发送。模型生成文字后，终端会立即显示完整的 UTF-8 字符。下面的路径换成自己的 GGUF 文件即可。
+
+```sh
+./build/lumen-cli -m /path/to/Qwen3.5-0.8B-F16.gguf
+```
+
+也可以直接运行 `./build/lumen-cli` 并按提示输入模型路径。经常使用同一模型时，在当前 shell 中设置一次 `LUMEN_MODEL`。命令行指定的模型优先。
+
+```sh
+export LUMEN_MODEL=/path/to/Qwen3.5-0.8B-BF16.gguf
+./build/lumen-cli
+```
+
+| 操作 | 效果 |
+| --- | --- |
+| `/clear` | 清空本次对话历史，保留系统提示词和思考模式 |
+| `/thinking on`、`/thinking off`、`/thinking auto` | 开启、关闭思考或采用模型模板默认值 |
+| 生成时按 Ctrl+C | 取消当前轮，继续对话。已显示的部分回答不写入历史 |
+| `/help` | 显示命令 |
+| `/exit` 或输入时按 Ctrl+D | 结束会话 |
+
+用 `-s` 设置系统提示词，`-p` 指定开场问题，`-n` 限制每轮新 token 数（默认 256），`-c` 限制总上下文。管道输入按行提问，标准输出只写回答，提示和诊断写到标准错误。原有的 `lumen chat` 适合一次性请求。
+
+同一进程复用模型、分词器和已解析模板。每轮重新渲染并预填充完整历史，暂不跨轮复用 KV 和递推状态。长对话的首个 token 会等得更久，上下文不足时可用 `/clear` 重新开始。
 
 ## 构建与试用
 
 需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。CPU 推理无需 CUDA、Rust、Python 或 llama.cpp。
 
-聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。仅使用分词和普通续写时，可配置 `-DLUMEN_CHAT=OFF` 跳过这两个依赖。关闭 `LUMEN_TOKENIZER` 也会关闭聊天功能。
+聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。仅使用分词和普通续写时，可配置 `-DLUMEN_CHAT=OFF` 跳过这两个依赖。关闭 `LUMEN_TOKENIZER` 也会关闭聊天功能。关闭聊天功能时只构建原有的 `lumen` 命令行程序。
 
 默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。配置时追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖，仍可检查文件、按 ID 提取嵌入、跟踪解码层、执行投影和按 ID 生成。
 
@@ -153,7 +180,7 @@ int main() {
 }
 ```
 
-从 [Engine::generate](src/runtime/engine.cpp) 可跟到 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。
+从 [Engine::generate](src/runtime/engine.cpp) 可跟到 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。`on_token` 在选出每个非 EOS 的 ID 后同步调用。设置 `should_stop` 可以在预填充或解码步骤间取消请求，返回已发出的 ID 与 `StopReason::cancelled`。
 
 ### M3.1 实验：用模型自带的聊天模板提问
 
@@ -168,7 +195,7 @@ model=Qwen3.5-0.8B-BF16.gguf
 ./build/lumen chat "$model" --prompt "你好" --thinking auto --show-prompt --show-top 1 --max-new-tokens 0
 ```
 
-- CLI 每次接收一条非空 `--prompt` 和可选的 `--system`。支持 `generate` 的生成参数。`--show-prompt` 将渲染后的完整对话写到标准错误，可能含敏感内容。标准输出只写模型生成的文本。
+- `lumen chat` 每次接收一条非空 `--prompt` 和可选的 `--system`。支持 `generate` 的生成参数。`--show-prompt` 将渲染后的完整对话写到标准错误，可能含敏感内容。标准输出只写模型生成的文本。
 - `--thinking auto` 是默认值，渲染时省略 `enable_thinking`。本地 0.8B 模板默认补齐空的思考段，4B 模板默认打开思考段。`on` 和 `off` 显式传入布尔值，具体行为取决于模板。该选项不改变权重格式支持范围。
 - 从 GGUF 构建的模板拒绝 system 和 user 正文中的控制标记与用户定义标记，例如 `<|im_end|>`。缺少模板或渲染失败时会报错。普通续写仍使用 `generate`。
 - [ChatTemplate](include/lumen/chat_template.hpp) 支持多轮纯文本消息。构建一次可重复渲染不同的历史。助手历史可含思考标记，应来自可信来源。当前不处理工具调用、多模态或跨请求缓存。
@@ -239,7 +266,7 @@ done
 | 模型 | Qwen3.5 Dense 文本主干，按 0.8B、2B、4B、9B 逐个验证，当前规划上限为 9B。暂缓视觉、视频、MoE 和多 token 预测（MTP） |
 | 输入 | 仅 GGUF。先支持单文件、小端 v3，从同一文件读取配置、权重和词表。后续按大模型样本需要支持分片 GGUF |
 | 执行 | CPU 或单张 NVIDIA GPU。每次运行选择一个后端，不做多卡、分布式或跨设备拆层 |
-| 使用方式 | 离线 CLI 和小型 C++ API 支持聊天消息、原始文本和 token ID。后续增加流式输出和批量请求 |
+| 使用方式 | 离线 CLI 和小型 C++ API 支持聊天消息、原始文本和 token ID。`lumen-cli` 支持多轮流式输出，批量请求留待后续 |
 | 工程 | C++20、CMake、GoogleTest、CTest。CUDA 可选，CPU 构建无需 CUDA Toolkit。推理运行时不依赖 Python、PyTorch 或 llama.cpp |
 
 CPU 命令已可用，第二条 CUDA 命令是 M4 的验收目标。
@@ -337,12 +364,12 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M1 · 文本与权重（已完成） | `tokenize`、token ID 入口、BF16/F16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
 | M2 · 前四层（已完成） | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
 | M3 · v0.1（已完成） | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
-| M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮 C++ 消息、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
+| M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮流式 `lumen-cli`、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先支持 Q8_0，再按真实 Q4_K_M 文件补齐 Q4_K、Q5_K、Q6_K 等混合编码，逐步验证到 9B | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。9B 在容量足够的 CPU 或单卡环境验收 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |
 
-M3 后可独立推进 CPU 量化与 CUDA。流式解码、temperature、top-k 和 top-p 也可从此时逐项加入。性能优化以可复现的基线为前提，先测量，再决定是否引入算子融合、CUDA Graph 或前缀复用。
+M3 后可独立推进 CPU 量化与 CUDA。temperature、top-k 和 top-p 也可从此时逐项加入。性能优化以可复现的基线为前提，先测量，再决定是否引入算子融合、CUDA Graph 或前缀复用。
 
 ### 对照与性能测试
 
