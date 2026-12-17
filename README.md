@@ -8,7 +8,7 @@ Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从�
 
 需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。CPU 推理无需 CUDA、Rust、Python 或 llama.cpp。
 
-聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。
+聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。仅使用分词和普通续写时，可配置 `-DLUMEN_CHAT=OFF` 跳过这两个依赖。关闭 `LUMEN_TOKENIZER` 也会关闭聊天功能。
 
 默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。配置时追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖，仍可检查文件、按 ID 提取嵌入、跟踪解码层、执行投影和按 ID 生成。
 

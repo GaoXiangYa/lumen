@@ -19,6 +19,9 @@ target_link_libraries(lumen_tests PRIVATE lumen_core ggufpp::ggufpp gguf_sample 
 if(LUMEN_TOKENIZER)
     target_sources(lumen_tests PRIVATE byte_bpe_test.cpp tokenizer_test.cpp)
 endif()
+if(LUMEN_CHAT)
+    target_sources(lumen_tests PRIVATE chat_template_test.cpp)
+endif()
 gtest_discover_tests(lumen_tests PROPERTIES LABELS unit)
 
 # Only the CLI integration tests need files on disk.

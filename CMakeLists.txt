@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(lumen LANGUAGES CXX)
 
 include(CTest)
+include(CMakeDependentOption)
 include(FetchContent)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -51,6 +52,18 @@ if(LUMEN_TOKENIZER)
     target_sources(lumen_core PRIVATE src/tokenizer/byte_bpe.cpp src/tokenizer/tokenizer.cpp)
     target_compile_definitions(lumen_core PUBLIC LUMEN_TOKENIZER=1)
     target_link_libraries(lumen_core PRIVATE ICU::uc ICU::i18n)
+endif()
+
+cmake_dependent_option(LUMEN_CHAT "Render GGUF chat templates with Minja" ON "LUMEN_TOKENIZER" OFF)
+if(LUMEN_CHAT)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minja/include/minja/minja.hpp" OR
+       NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/json/single_include/nlohmann/json.hpp")
+        message(FATAL_ERROR "Missing chat dependencies. Run git submodule update --init --recursive or configure with -DLUMEN_CHAT=OFF")
+    endif()
+    target_sources(lumen_core PRIVATE src/chat/chat_template.cpp)
+    target_include_directories(lumen_core SYSTEM PRIVATE
+        third_party/minja/include third_party/json/single_include)
+    target_compile_definitions(lumen_core PUBLIC LUMEN_CHAT=1)
 endif()
 
 add_executable(lumen apps/lumen.cpp)

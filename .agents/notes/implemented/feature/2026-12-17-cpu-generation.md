@@ -14,6 +14,8 @@ Status: implemented
 
 `Engine::generate()` 按提示词与续写的总长度限制上下文。位置单独统计成功前向的次数。只有还需预测下一个 token 才回送刚选出的 ID。EOS 不写入输出或缓存。没有生成空间时，验证输入后立即返回，位置为零。
 
+[聊天模板](2026-12-17-chat-template.md)在分词前处理消息。引擎仍只接受 ID，原始续写路径不受模板影响。
+
 ## Alternatives considered
 
 - 每步直接返回 logits 可以简化调用，但预填充中间位置也会扫描整个输出矩阵。

@@ -1,5 +1,8 @@
 // Reference revisions and reproduction commands are recorded in README.md.
 #include "io/weight_reader.hpp"
+#ifdef LUMEN_CHAT
+#include <lumen/chat_template.hpp>
+#endif
 #include <lumen/cpu_model.hpp>
 #include <lumen/engine.hpp>
 #ifdef LUMEN_TOKENIZER
@@ -31,6 +34,32 @@ TEST(Qwen35Reference, MatchesOfficialTokenizer) {
     EXPECT_EQ(tokenizer.encode(chat), ids);
     EXPECT_EQ(tokenizer.decode(ids), chat);
     EXPECT_EQ(tokenizer.eos_id(), 248046U);
+}
+#endif
+
+#ifdef LUMEN_CHAT
+TEST(Qwen35Reference, RendersGgufChatHistoryAndMatchesPromptIds) {
+    // Jinja2 with trim_blocks/lstrip_blocks, then HF tokenizers without extra tokens.
+    const auto chat = ChatTemplate::from_gguf(LUMEN_TEST_MODEL);
+    const std::array single{ChatMessage{ChatRole::user, "你好"}};
+    const std::string prefix = "<|im_start|>user\n你好<|im_end|>\n<|im_start|>assistant\n<think>\n";
+    const auto prompt = chat.render(single);
+    EXPECT_EQ(prompt, prefix + "\n</think>\n\n");
+    EXPECT_EQ(chat.render(single, {.enable_thinking = true}), prefix);
+    EXPECT_EQ(chat.render(single, {.enable_thinking = false}), prompt);
+    EXPECT_EQ(Tokenizer{LUMEN_TEST_MODEL}.encode(prompt),
+              (std::vector<TokenId>{248045, 846, 198, 109266, 248046, 198, 248045, 74455, 198,
+                                    248068, 271, 248069, 271}));
+
+    const std::array history{ChatMessage{ChatRole::system, " 简短回答 "},
+                             ChatMessage{ChatRole::user, "问题一"},
+                             ChatMessage{ChatRole::assistant, "<think>旧思考</think>\n\n回答一"},
+                             ChatMessage{ChatRole::user, "问题二"}};
+    EXPECT_EQ(chat.render(history, {.add_generation_prompt = false}),
+              "<|im_start|>system\n简短回答<|im_end|>\n<|im_start|>user\n问题一<|im_end|>\n"
+              "<|im_start|>assistant\n回答一<|im_end|>\n<|im_start|>user\n问题二<|im_end|>\n");
+    const std::array invalid{history[1], history[0]};
+    EXPECT_THROW((void)chat.render(invalid), std::runtime_error);
 }
 #endif
 

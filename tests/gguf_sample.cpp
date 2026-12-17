@@ -86,6 +86,12 @@ auto make_gguf(Sample sample) -> std::string {
             u64(header, entries);
             return header + metadata;
         }
+        // End the prompt with "a" to drive the existing a -> b -> c -> EOS weights.
+        field("tokenizer.chat_template", 8);
+        string_field(metadata,
+                     "{% for m in messages %}{{ m.content }}{{ eos_token }}{% endfor %}"
+                     "{% if enable_thinking is defined and enable_thinking %}<think>{% endif %}"
+                     "{% if add_generation_prompt %}a{% endif %}");
     } else {
         field("tokenizer.ggml.tokens", 9);
         u32(metadata, 8); // STRING[]
