@@ -15,9 +15,23 @@ class Scheduler {
         return !active_.empty() || !waiting_.empty() || !completed_.empty();
     }
     auto step() -> std::vector<RequestOutput>;
-    void require_idle() const;
+    // Guard the public queue even while a blocking call drives a private batch.
+    class Drive {
+      public:
+        explicit Drive(Scheduler& scheduler) : scheduler_{scheduler} {
+            scheduler_.require_idle();
+            scheduler_.running_ = true;
+        }
+        Drive(const Drive&) = delete;
+        auto operator=(const Drive&) -> Drive& = delete;
+        ~Drive() { scheduler_.running_ = false; }
+
+      private:
+        Scheduler& scheduler_;
+    };
 
   private:
+    void require_idle() const;
     // List nodes have stable addresses. The turn borrows the owned prompt,
     // callbacks and state even when the engine itself is moved.
     struct Request {

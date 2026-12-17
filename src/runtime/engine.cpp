@@ -37,7 +37,7 @@ auto Engine::step() -> std::vector<RequestOutput> { return scheduler_->step(); }
 
 auto Engine::generate_batch(std::span<const GenerationRequest> requests)
     -> std::vector<GenerationResult> {
-    scheduler_->require_idle();
+    const runtime::Scheduler::Drive drive{*scheduler_};
     runtime::Scheduler batch{backend_, info_, scheduler_->options()};
     std::vector<GenerationResult> results(requests.size());
     // This private queue assigns consecutive IDs starting at one.
@@ -65,6 +65,7 @@ auto Engine::start_session() const -> Session { return Session{backend_, info_};
 
 auto Engine::generate(std::span<const TokenId> prompt,
                       const GenerationOptions& options) -> GenerationResult {
+    const runtime::Scheduler::Drive drive{*scheduler_};
     return start_session().generate(prompt, options);
 }
 

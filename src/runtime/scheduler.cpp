@@ -86,7 +86,7 @@ void decode(Backend& backend, std::span<const DecodeInput> rows,
 } // namespace
 
 auto Scheduler::step() -> std::vector<RequestOutput> {
-    require_idle();
+    const Drive drive{*this};
     while (!waiting_.empty() && active_.size() < options_.max_sequences)
         active_.splice(active_.end(), waiting_, waiting_.begin());
 
@@ -104,7 +104,6 @@ auto Scheduler::step() -> std::vector<RequestOutput> {
     completed_.reserve(offset + count);
     std::vector<RequestOutput> events;
     events.swap(completed_);
-    running_ = true;
     const auto capacity = options_.batch_decode ? backend_->decode_capacity() : 1U;
     auto it = active_.begin();
     for (auto left = count; left; --left, ++it) {
@@ -158,7 +157,6 @@ auto Scheduler::step() -> std::vector<RequestOutput> {
         else
             active_.splice(active_.end(), active_, active_.begin());
     }
-    running_ = false;
     return events;
 }
 

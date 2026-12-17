@@ -263,6 +263,28 @@ TEST(EngineQueue, BatchPreservesInputOrderSeedsAndAnUnrelatedQueue) {
     EXPECT_TRUE(engine.generate_batch({}).empty());
 }
 
+TEST(EngineQueue, BlockingCallbacksCannotDriveThePublicQueueAndFailuresDrainTheBatch) {
+    Calls calls;
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    const auto pending = engine.submit(prompt);
+    std::vector<GenerationRequest> requests{{{0, 1}}, {{1}}};
+    requests[0].options.on_token = [&](TokenId) {
+        EXPECT_THROW((void)engine.cancel(pending), std::logic_error);
+        EXPECT_THROW((void)engine.step(), std::logic_error);
+        EXPECT_THROW((void)engine.generate(prompt), std::logic_error);
+        throw std::runtime_error("stream closed");
+    };
+    std::vector<TokenId> other;
+    requests[1].options.on_token = [&](TokenId id) { other.push_back(id); };
+    EXPECT_THROW((void)engine.generate_batch(requests), std::runtime_error);
+    EXPECT_EQ(other, (std::vector<TokenId>{1, 1}));
+    EXPECT_EQ(calls.created, 2);
+    EXPECT_EQ(calls.destroyed, 2);
+    EXPECT_TRUE(engine.cancel(pending));
+    EXPECT_EQ(engine.step().size(), 1U);
+    EXPECT_FALSE(engine.has_pending_requests());
+}
+
 TEST(EngineQueue, ValidationAndCallbackFailureDoNotPoisonOtherRequests) {
     Calls calls;
     Engine engine{std::make_unique<TestBackend>(calls)};
