@@ -2,6 +2,7 @@ add_library(gguf_sample STATIC gguf_sample.cpp)
 target_compile_features(gguf_sample PUBLIC cxx_std_20)
 
 add_executable(lumen_tests
+    evaluation_test.cpp
     benchmark_test.cpp
     "${PROJECT_SOURCE_DIR}/bench/benchmark.cpp"
     qwen35_test.cpp
@@ -14,7 +15,7 @@ add_executable(lumen_tests
     full_attention_test.cpp
     cpu_ops_test.cpp)
 target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/bench")
-target_link_libraries(lumen_tests PRIVATE lumen_core ggufpp::ggufpp gguf_sample GTest::gtest_main)
+target_link_libraries(lumen_tests PRIVATE lumen_core lumen_evaluation ggufpp::ggufpp gguf_sample GTest::gtest_main)
 if(LUMEN_TOKENIZER)
     target_sources(lumen_tests PRIVATE byte_bpe_test.cpp tokenizer_test.cpp)
 endif()
