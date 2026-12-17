@@ -58,10 +58,14 @@ auto make_gguf(Sample sample) -> std::string {
 
     field("general.architecture", 8);
     string_field(metadata, sample == Sample::wrong_arch ? "qwen35moe" : "qwen35");
-    const bool generation = sample == Sample::generation;
+    const bool generation = sample == Sample::generation || sample == Sample::session;
     std::uint32_t vocab_size = 3;
     if (sample == Sample::tokenizer || generation) {
-        const BpeVocab vocab;
+        BpeVocab vocab;
+        if (sample == Sample::session) {
+            // Preserve the generated b and c as separate IDs when re-encoding history.
+            vocab.merges = {"1 2"};
+        }
         vocab_size = static_cast<std::uint32_t>(vocab.tokens.size());
         field("tokenizer.ggml.model", 8);
         string_field(metadata, "gpt2");
@@ -94,10 +98,16 @@ auto make_gguf(Sample sample) -> std::string {
         }
         // End the prompt with "a" to drive the existing a -> b -> c -> EOS weights.
         field("tokenizer.chat_template", 8);
-        string_field(metadata,
-                     "{% for m in messages %}{{ m.content }}{{ eos_token }}{% endfor %}"
-                     "{% if enable_thinking is defined and enable_thinking %}<think>{% endif %}"
-                     "{% if add_generation_prompt %}a{% endif %}");
+        // The session fixture restores the assistant marker for old turns but
+        // drops the optional thinking marker, exercising both reuse and replay.
+        std::string chat = "{% for m in messages %}";
+        if (sample == Sample::session) {
+            chat += "{% if m.role == 'assistant' %}a{% endif %}";
+        }
+        chat += "{{ m.content }}{{ eos_token }}{% endfor %}"
+                "{% if enable_thinking is defined and enable_thinking %}<think>{% endif %}"
+                "{% if add_generation_prompt %}a{% endif %}";
+        string_field(metadata, chat);
     } else {
         field("tokenizer.ggml.tokens", 9);
         u32(metadata, 8); // STRING[]

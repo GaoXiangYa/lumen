@@ -29,3 +29,15 @@ dialogue(sample "x\n/clear\nx\n" 0 "!\n!\n" "token limit" generation.gguf -n 1
     --temperature 100 --top-k 2 --top-p 1 --seed 42)
 dialogue(bad_seed "" 2 "" "invalid value for --seed" generation.gguf --seed -1)
 dialogue(conflict "" 2 "" "--greedy conflicts" generation.gguf --greedy --temperature 0.5)
+
+# The stable fixture re-encodes the first prompt and both forwarded answer IDs.
+dialogue(reuse "x\ny\n/clear\nz\n" 0 "bc\nbc\nbc\n"
+    "[reused=0 prefill=3]\n[reused=5 prefill=4]\n[history cleared]\n[reused=0 prefill=3]"
+    session.gguf --show-reuse)
+dialogue(last_prediction "x\ny\n" 0 "b\nb\n" "[reused=3 prefill=5]"
+    session.gguf --show-reuse -n 1)
+dialogue(rewrite "/thinking on\nx\n/thinking off\ny\n" 0 "bc\nbc\n" "[reused=0 prefill=9]"
+    session.gguf --show-reuse)
+dialogue(retokenize "x\ny\n" 0 "bc\nbc\n" "[reused=0 prefill=7]" generation.gguf --show-reuse)
+dialogue(retry_after_overflow "x\nverylonginput\ny\n" 1 "bc\nbc\n" "[reused=5 prefill=4]"
+    session.gguf --show-reuse)

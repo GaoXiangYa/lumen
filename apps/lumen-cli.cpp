@@ -32,6 +32,7 @@ constexpr std::string_view usage =
     "  -s, --system TEXT       System message retained by /clear\n"
     "  -n, --max-new-tokens N  Maximum generated tokens per turn (default: 256)\n"
     "  -c, --context N         Total context in tokens (default: model limit)\n"
+    "      --show-reuse        Report reused and newly prefilled prompt tokens on stderr\n"
     "      --thinking MODE     auto, on or off (default: auto)\n";
 constexpr std::string_view commands =
     "/help  Show commands     /clear  Clear history     /exit  Quit\n"
@@ -50,6 +51,7 @@ struct Config {
     std::optional<std::string> system, prompt;
     lumen::ChatOptions chat;
     lumen::GenerationOptions generation;
+    bool show_reuse = false;
 };
 
 auto thinking(std::string_view mode) -> std::optional<bool> {
@@ -81,6 +83,10 @@ auto parse(int argc, char** argv) -> Config {
         if (flag == "--help" || flag == "-h") {
             std::cout << usage << lumen::cli::sampling_usage << commands;
             std::exit(0);
+        }
+        if (flag == "--show-reuse" && !config.show_reuse) {
+            config.show_reuse = true;
+            continue;
         }
         if (flag == "--greedy") {
             sampling.greedy();
@@ -166,7 +172,8 @@ class Conversation {
   public:
     explicit Conversation(const Config& config)
         : chat_{lumen::ChatTemplate::from_gguf(config.model)}, tokenizer_{config.model},
-          engine_{config.model}, options_{config.generation}, chat_options_{config.chat} {
+          engine_{config.model}, session_{engine_.start_session()}, options_{config.generation},
+          chat_options_{config.chat}, show_reuse_{config.show_reuse} {
         if (options_.context && *options_.context > engine_.max_context()) {
             throw std::invalid_argument("context exceeds model limit of " +
                                         std::to_string(engine_.max_context()));
@@ -177,6 +184,7 @@ class Conversation {
     }
 
     void clear() {
+        session_.reset();
         const bool system = !history_.empty() && history_.front().role == lumen::ChatRole::system;
         history_.resize(system ? 1 : 0);
     }
@@ -188,6 +196,8 @@ class Conversation {
         // Commit a complete pair only after successful generation.
         auto messages = history_;
         messages.push_back({lumen::ChatRole::user, line});
+        // Templates can rewrite earlier replies, and BPE can merge across a
+        // message boundary. Only the freshly encoded full prompt is authoritative.
         const auto ids = tokenizer_.encode(chat_.render(messages, chat_options_));
         if (ids.size() >= options_.context.value_or(engine_.max_context())) {
             throw std::length_error("context full, use /clear or shorten your message");
@@ -204,7 +214,7 @@ class Conversation {
                 answer += text;
             }
         };
-        const auto result = engine_.generate(ids, options);
+        const auto result = session_.generate(ids, options);
         guard.clear_status();
         if (!answer.ends_with('\n')) {
             std::cout << '\n' << std::flush;
@@ -212,6 +222,10 @@ class Conversation {
         if (result.stop_reason == lumen::StopReason::cancelled) {
             std::cerr << "[cancelled]\n";
             return;
+        }
+        if (show_reuse_) {
+            std::cerr << "[reused=" << result.reused_tokens
+                      << " prefill=" << ids.size() - result.reused_tokens << "]\n";
         }
         if (result.stop_reason == lumen::StopReason::context) {
             std::cerr << "[context full, use /clear]\n";
@@ -226,8 +240,10 @@ class Conversation {
     lumen::ChatTemplate chat_;
     lumen::Tokenizer tokenizer_;
     lumen::Engine engine_;
+    lumen::Session session_;
     lumen::GenerationOptions options_;
     lumen::ChatOptions chat_options_;
+    bool show_reuse_;
     std::vector<lumen::ChatMessage> history_;
 };
 

@@ -15,6 +15,7 @@ enum class Sample {
     deep_decoder,
     bad_mtp,
     generation,
+    session,
     unsupported_encoding,
     explicit_layers,
     wrong_arch,

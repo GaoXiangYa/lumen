@@ -20,6 +20,7 @@ auto main() -> int {
     write_sample("decoder.gguf", Sample::decoder);
     write_sample("deep.gguf", Sample::deep_decoder);
     write_sample("generation.gguf", Sample::generation);
+    write_sample("session.gguf", Sample::session);
     write_sample("numeric.gguf", Sample::numeric);
     write_sample("tokenizer.gguf", Sample::tokenizer);
     write_sample("explicit.gguf", Sample::explicit_layers);

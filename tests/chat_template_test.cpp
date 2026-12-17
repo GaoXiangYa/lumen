@@ -1,4 +1,5 @@
 #include <lumen/chat_template.hpp>
+#include <lumen/engine.hpp>
 #include <lumen/tokenizer.hpp>
 
 #include "sample_file.hpp"
@@ -38,6 +39,39 @@ TEST(ChatTemplate, UsesGgufVocabularyAndKeepsTemplateControlTokens) {
     EXPECT_EQ(prompt, "b<|im_end|><think>a");
     EXPECT_EQ(Tokenizer{file.path()}.encode(prompt), (std::vector<TokenId>{65, 261, 262, 64}));
     EXPECT_EQ(chat.render(history), "b<|im_end|>a");
+}
+
+TEST(ChatTemplate, SessionMatchesFreshTurnsWithAndWithoutThinkingHistory) {
+    const SampleFile file{Sample::session};
+    const auto chat = ChatTemplate::from_gguf(file.path());
+    const Tokenizer tokenizer{file.path()};
+    Engine engine{file.path()};
+    for (bool thinking : {false, true}) {
+        SCOPED_TRACE(thinking);
+        auto session = engine.start_session();
+        std::vector<ChatMessage> messages{{user, "x"}};
+        for (int turn = 0; turn < 2; ++turn) {
+            const auto text = chat.render(messages, {.enable_thinking = turn == 0 && thinking});
+            const auto ids = tokenizer.encode(text);
+            GenerationOptions options;
+            std::vector<std::vector<float>> logits;
+            options.on_logits = [&](auto, auto scores) {
+                logits.emplace_back(scores.begin(), scores.end());
+            };
+            const auto full = engine.generate(ids, options);
+            const auto expected = logits;
+            logits.clear();
+            const auto result = session.generate(ids, options);
+            EXPECT_EQ(result.tokens, full.tokens);
+            EXPECT_EQ(result.stop_reason, full.stop_reason);
+            EXPECT_EQ(result.position, full.position);
+            EXPECT_EQ(logits, expected);
+            // Rendering an old reply omits its thinking marker, invalidating that prefix.
+            EXPECT_EQ(result.reused_tokens, turn == 1 && !thinking ? 5U : 0U);
+            messages.push_back({assistant, tokenizer.decode(result.tokens)});
+            messages.push_back({user, "y"});
+        }
+    }
 }
 
 TEST(ChatTemplate, ChecksSystemAndUserContentButAllowsAssistantReasoning) {
