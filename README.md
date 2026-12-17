@@ -2,13 +2,13 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已完成 M1。** Lumen 可以检查 Qwen3.5 Dense GGUF、编码和解码文本、按需读取 BF16/F32 权重，并在 CPU 上执行词嵌入和输出投影。解码层前向计算与文本生成分别安排在 M2 和 M3。
+**已完成 M2。** Lumen 可以在 CPU 上逐个 token 执行 Qwen3.5 Dense 的前四个解码层，观察每层的隐藏向量、卷积历史、递推矩阵和 KV 缓存。当前使用 BF16/F32 GGUF 权重和 FP32 计算。全模型前向和文本生成安排在 M3。
 
 ## 构建与试用
 
-需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。M1 无需 CUDA、Rust 或 Python。
+需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。M2 无需 CUDA、Rust 或 Python。
 
-默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。若只需要检查文件、按 ID 提取嵌入和执行投影，追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖。
+默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。若只需要检查文件、按 ID 提取嵌入、跟踪解码层和执行投影，追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -71,7 +71,48 @@ model=Qwen3.5-0.8B-BF16.gguf
 
 C++ 入口为 [Tokenizer](include/lumen/tokenizer.hpp) 和 [CpuModel](include/lumen/cpu_model.hpp)。[WeightReader](src/io/weight_reader.cpp) 支持读取整个张量或连续切片，统一转换为 FP32。CPU 模型在读取数值前检查主干形状及编码，暂不支持量化权重计算。
 
-### M1 对照测试
+### M2 实验：跟踪前四层
+
+先用 CTest 生成的四层微型模型试跑。每一行对应一个位置的一层，位置和层号从 0 开始。
+
+```sh
+./build/lumen trace build/tests/decoder.gguf --ids 0,1
+```
+
+换成上表的 0.8B BF16 模型，下面两条命令应给出相同的跟踪结果。
+
+```sh
+./build/lumen trace "$model" --text "你好，Lumen"
+./build/lumen trace "$model" --ids 109266,3709,43,26994
+```
+
+观察第一个 token 和第四个 token。下表中的数字都是每层保存的 FP32 元素个数。CLI 同时显示输出向量的长度 `hidden`、首元素 `h[0]` 和欧几里得范数 `L2`。
+
+| 层 | 缓存 | 处理 1 个 token | 处理 4 个 token |
+| --- | --- | ---: | ---: |
+| 0、1、2 各层 | 卷积历史 `conv` | 18,432 | 18,432 |
+| 0、1、2 各层 | 递推矩阵 `recurrent` | 262,144 | 262,144 |
+| 3 | `keys` 和 `values` 各自的长度 | 512 | 2,048 |
+
+前三层用新投影更新固定长度的卷积窗口，再把新信息写入递推矩阵。第 3 层在计算注意力前追加当前位置的 K 和 V，每个位置各占 2 个 KV 头 × 256 维。当前 CPU 实现用 FP32 存储 KV，后文的 16 位内存预算用于对比。
+
+在 C++ 中可用 [CpuModel 和 CpuSequence](include/lumen/cpu_model.hpp) 查看具体数值。
+
+```cpp
+lumen::CpuModel model{"Qwen3.5-0.8B-BF16.gguf"};
+auto sequence = model.start_sequence();
+sequence.step(109266);
+const auto first = sequence.layer(0);
+const auto fourth = sequence.layer(3);
+std::cout << first.recurrent.size() << " " << fourth.keys.size() << '\n';
+sequence.reset();
+```
+
+首次调用 `start_sequence()` 时加载前四层权重。多个序列共享权重和文件流，需串行调用，缓存与位置分别维护。`layer()` 返回只读视图，下一次 `step()` 或 `reset()` 会使旧视图失效。若要跨步比较，请先复制数据。重置保留模型权重并清空本序列状态。
+
+建议从 [DecoderLayer::forward](src/models/qwen35/decoder.cpp) 阅读两次残差相加，再分别跟进 [Gated DeltaNet](src/models/qwen35/delta_net.cpp)、[全注意力](src/models/qwen35/full_attention.cpp) 和 [CPU 基础算子](src/backends/cpu/ops.cpp)。
+
+### M1 和 M2 对照测试
 
 可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 使用上表指定版本的 0.8B BF16 文件。测试不会自动下载模型。
 
@@ -84,6 +125,8 @@ ctest --test-dir build-reference -L reference --output-on-failure
 
 - 分词基准使用 Hugging Face tokenizers 0.22.2 与 [Qwen 官方词表和分词配置](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/2fc06364715b967f1860aea9cf38778875588b17/tokenizer.json)。开发时另做了 1,013 条混合文本对照，ID 全部一致。仓库保留了其中的代表性输入。
 - 数值基准直接解码原文件中的 BF16 嵌入行和 F32 权重，用双精度累加第 0 行与第 0、1、248045 行的点积，允许 FP32 结果与基准相差 `1e-6`。开发时使用原文件的元数据、张量目录和上述抽样权重区间构造稀疏文件，只核对已取得的数值，未校验全部权重。
+- M2 使用相同版本 GGUF 的前四层全部 53 个张量和四行输入嵌入，独立用 NumPy FP64 按整段输入计算参考值。开发时逐元素比较 4 个位置的 16 份隐藏向量及其缓存，隐藏向量最大绝对误差为 `4.90e-6` 以内，缓存最大绝对误差为 `2.36e-5` 以内。该对照仅覆盖 0.8B 的前四层。
+- 仓库中的 `FourTokenDecoderTraceAndReset` 回归测试保存每个位置、每层的输出首元素、输出与缓存的范数，并校验重置后所有隐藏向量能逐元素复现。默认单元测试另外覆盖合并和拆分的投影权重、不同 K/V 头数以及请求隔离。
 
 ## 第一个可用版本
 
@@ -188,7 +231,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | --- | --- | --- |
 | M0 · 查看模型（已完成） | CMake、CPU 构建、CTest、ggufpp 接入、`inspect` | 复现样本目录与状态预算。错误架构、缺失权重、错误维度有明确诊断 |
 | M1 · 文本与权重（已完成） | `tokenize`、token ID 入口、BF16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
-| M2 · 前四层 | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
+| M2 · 前四层（已完成） | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
 | M3 · v0.1 | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先支持 F16 和 Q8_0，再按真实 Q4_K_M 文件补齐 Q4_K、Q5_K、Q6_K 等混合编码，逐步验证到 9B | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。9B 在容量足够的 CPU 或单卡环境验收 |
@@ -207,7 +250,7 @@ ctest --test-dir build -L cli --output-on-failure
 ```
 
 - **默认测试**用手算的小张量和最小 GGUF 样本，覆盖数值、边界与错误路径。CPU 开启编译器警告、clang-tidy、ASan 和 UBSan 检查。
-- **真实模型测试**固定 GGUF 哈希、参考实现版本、输入 ID 和解码参数。用 llama.cpp 离线导出对照数据。逐步喂给两端相同的历史 token，记录首个偏差的层和位置。按算子与精度设绝对、相对容差，另外报告 top-k 和贪心结果。
+- **后续全模型测试**固定 GGUF 哈希、参考实现版本、输入 ID 和解码参数。计划用 llama.cpp 离线导出对照数据。逐步喂给两端相同的历史 token，记录首个偏差的层和位置。按算子与精度设绝对、相对容差，另外报告 top-k 和贪心结果。
 - **性能测试**固定硬件、精度、提示词长度和生成长度，预热后分别记录加载耗时、首 token 延迟、prefill 与 decode 的 tokens/s、峰值内存和显存。GPU 计时明确同步边界。
 
 ### 从参考项目借鉴什么
