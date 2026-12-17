@@ -64,11 +64,27 @@ auto WeightReader::load(std::string_view name) -> std::vector<float> {
     return result;
 }
 
-void WeightReader::read(std::string_view name, std::uint64_t first, std::span<float> destination) {
+auto WeightReader::checked_slice(std::string_view name, std::uint64_t first,
+                                 std::size_t count) const -> const ggufpp::tensor_info& {
     const auto& tensor = lookup(name);
-    if (first > tensor.element_count || destination.size() > tensor.element_count - first) {
+    if (first > tensor.element_count || count > tensor.element_count - first) {
         throw std::out_of_range(tensor.name + ": weight slice exceeds tensor bounds");
     }
+    return tensor;
+}
+
+void WeightReader::read_half(std::string_view name, std::uint64_t first,
+                             std::span<std::uint16_t> destination) {
+    const auto& tensor = checked_slice(name, first, destination.size());
+    if (tensor.type != ggufpp::tensor_type::bf16 && tensor.type != ggufpp::tensor_type::f16) {
+        throw std::invalid_argument(tensor.name + ": expected a 16-bit floating-point tensor");
+    }
+    const auto index = static_cast<std::size_t>(&tensor - document().tensors().data());
+    file_.read_tensor(index, first * sizeof(std::uint16_t), std::as_writable_bytes(destination));
+}
+
+void WeightReader::read(std::string_view name, std::uint64_t first, std::span<float> destination) {
+    const auto& tensor = checked_slice(name, first, destination.size());
     const auto index = static_cast<std::size_t>(&tensor - document().tensors().data());
     if (tensor.type == ggufpp::tensor_type::f32) {
         file_.read_tensor(index, first * sizeof(float), std::as_writable_bytes(destination));

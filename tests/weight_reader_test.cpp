@@ -32,6 +32,19 @@ TEST(WeightReader, OffsetsCountElementsForBothEncodings) {
     EXPECT_THROW(reader.read("token_embd.weight", UINT64_MAX, values), std::out_of_range);
 }
 
+TEST(WeightReader, PreservesRawHalfBitsAndChecksEncodingAndBounds) {
+    const SampleFile sample{Sample::f16};
+    WeightReader reader{sample.path()};
+    std::array<std::uint16_t, 3> bits{};
+    for (auto name : {"test.bf16", "test.f16"}) {
+        reader.read_half(name, 16383, bits);
+        EXPECT_EQ(bits, (std::array<std::uint16_t, 3>{16383, 16384, 16385}));
+        EXPECT_THROW(reader.read_half(name, 65534, bits), std::out_of_range);
+        EXPECT_THROW(reader.read_half(name, UINT64_MAX, bits), std::out_of_range);
+    }
+    EXPECT_THROW(reader.read_half("output_norm.weight", 0, bits), std::invalid_argument);
+}
+
 TEST(WeightReader, DecodesAllHalfPrecisionBitPatternsAcrossBlocks) {
     const SampleFile sample{Sample::f16};
     WeightReader reader{sample.path()};

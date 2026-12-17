@@ -23,9 +23,14 @@ class WeightReader {
     }
     [[nodiscard]] auto load(std::string_view name) -> std::vector<float>;
     void read(std::string_view name, std::uint64_t first, std::span<float> destination);
+    // Preserve the original BF16 or IEEE F16 bits for packed CPU kernels.
+    void read_half(std::string_view name, std::uint64_t first,
+                   std::span<std::uint16_t> destination);
 
   private:
     [[nodiscard]] auto lookup(std::string_view name) const -> const ggufpp::tensor_info&;
+    auto checked_slice(std::string_view name, std::uint64_t first,
+                       std::size_t count) const -> const ggufpp::tensor_info&;
     ggufpp::File file_;
 };
 
