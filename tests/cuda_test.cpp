@@ -65,5 +65,44 @@ TEST_F(CudaTest, MatrixKernelsHandleRectangularTilesAndTransposedWeights) {
     }
     EXPECT_THROW(cuda::matmul(device_w.view(), x.view(), y.view(), stream), std::invalid_argument);
 }
+
+TEST_F(CudaTest, RowReductionsAndPartialRopeMatchCpu) {
+    cuda::Stream stream;
+    constexpr std::size_t width = 263;
+    auto x = values(3 * width), scale = values(width, 0.4F);
+    Array a{{3, width}}, weights{{width}};
+    upload(a.view(), x, stream);
+    upload(weights.view(), scale, stream);
+    const auto rows = [&](auto op) {
+        for (std::size_t i = 0; i < 3; ++i)
+            op(std::span{x}.subspan(i * width, width));
+        near(download(a.view(), stream), x);
+    };
+    cuda::rms_norm(a.view(), weights.view(), a.view(), 1e-6F, stream);
+    rows([&](auto row) { cpu::rms_norm(row, scale, 1e-6F); });
+    cuda::rope(a.view(), 170, 17, 10000.F, stream);
+    rows([](auto row) { cpu::rope(row, 170, 17, 10000.F); });
+    cuda::l2_norm(a.view(), 1e-6F, stream);
+    rows([](auto row) { cpu::l2_norm(row, 1e-6F); });
+    x[0] = 1000.F;
+    upload(a.view(), x, stream);
+    cuda::softmax(a.view(), stream);
+    rows([](auto row) { cpu::softmax(row); });
+    EXPECT_THROW(cuda::rope(a.view(), 3, 1, 1.F, stream), std::invalid_argument);
+}
+
+TEST_F(CudaTest, BroadcastResidualAndGatedActivation) {
+    cuda::Stream stream;
+    Array a{{2, 3}}, b{{3}}, out{{2, 3}};
+    upload(a.view(), cpu::Vector{1, 2, 3, 4, 5, 6}, stream);
+    upload(b.view(), cpu::Vector{3, 2, 1}, stream);
+    cuda::binary(cuda::Binary::add, a.view(), b.view().strided_slice(0, 2, 3, -1), out.view(),
+                 stream);
+    cpu::Vector expected{2, 4, 6, 5, 7, 9};
+    near(download(out.view(), stream), expected);
+    cuda::binary(cuda::Binary::swiglu, out.view(), a.view(), out.view(), stream);
+    cpu::swiglu(expected, cpu::Vector{1, 2, 3, 4, 5, 6});
+    near(download(out.view(), stream), expected);
+}
 } // namespace
 } // namespace lumen::test
