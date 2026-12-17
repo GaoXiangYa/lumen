@@ -2,6 +2,9 @@
 #include "cpu.hpp"
 #include "json.hpp"
 #include "sha256.hpp"
+#ifdef LUMEN_LLAMA_REVISION
+#include "llama_reference.hpp"
+#endif
 
 #include <fstream>
 #include <iostream>
@@ -16,6 +19,9 @@ constexpr std::string_view usage =
     "Usage: lumen-eval record MODEL.gguf --ids ID,ID,... [--context N] [--max-new-tokens N]\n"
     "                         [--top-k K] [--layers] [--threads N] > reference.json\n"
     "       lumen-eval check MODEL.gguf reference.json [--atol A] [--rtol R] [--threads N]\n"
+#ifdef LUMEN_LLAMA_REVISION
+    "  record --llama uses llama.cpp CPU logits (default context 512, no --layers).\n"
+#endif
     "  Defaults: model context, 5 greedy decisions, top 1, 1 CPU thread, exact comparison.\n";
 
 auto parse_ids(std::string_view value) -> std::vector<TokenId> {
@@ -47,9 +53,18 @@ auto run(std::span<char*> args) -> int {
     std::optional<std::size_t> context;
     Tolerance tolerance;
     bool layers = false;
+#ifdef LUMEN_LLAMA_REVISION
+    bool use_llama = false;
+#endif
     int threads = 1;
     for (std::size_t i = recording ? 3U : 4U; i < args.size(); ++i) {
         const std::string_view flag = args[i];
+#ifdef LUMEN_LLAMA_REVISION
+        if (recording && flag == "--llama") {
+            use_llama = true;
+            continue;
+        }
+#endif
         if (recording && flag == "--layers") {
             layers = true;
             continue;
@@ -84,6 +99,18 @@ auto run(std::span<char*> args) -> int {
     const std::filesystem::path model = args[2];
     const std::string build = LUMEN_EVAL_BUILD;
     if (recording) {
+#ifdef LUMEN_LLAMA_REVISION
+        if (use_llama) {
+            if (layers) {
+                throw UsageError("--llama does not export hidden layers");
+            }
+            plan.context = context.value_or(512);
+            auto ref = record_llama(model, plan, threads);
+            ref.sha256 = sha256(model);
+            write_reference(std::cout, ref);
+            return 0;
+        }
+#endif
         CpuModel cpu{model, threads};
         plan.context = context.value_or(cpu.max_context());
         auto ref = record(cpu, plan, layers ? LayerReader{cpu_layers} : LayerReader{});
