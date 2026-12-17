@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持[多请求调度与批量解码](#m5-多请求推理)，保留前四层跟踪实验。
+**已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持[多请求调度与批量解码](#m5-多请求推理)、[分页缓存与前缀复用](#m6-分页缓存与前缀复用)，保留前四层跟踪实验。
 
 ## 直接对话
 
@@ -363,7 +363,7 @@ int main() {
 | 情况 | 会话的处理方式 |
 | --- | --- |
 | 已计算的全部 ID 都匹配新提示词开头 | 只处理后缀。后缀为空时直接用当前位置的 logits |
-| 历史缩短、模板清理思考段或 BPE 合并改变了已计算的 ID | 重置整个序列，完整预填充 |
+| 历史缩短、模板清理思考段或 BPE 合并改变了已计算的 ID | 重置序列。默认完整重放，开启 M6 前缀缓存时可从匹配的快照恢复 |
 | 输入非法、超出上下文、没有生成额度 | 前向开始前结束，保留已有缓存。无额度时结果的 `position` 为 0，可用 `session.position()` 查看保留的位置 |
 | 生成中取消、后端或回调抛出异常 | 释放序列。取消时结果保留已输出的 ID 和中断位置。交互程序不提交这一轮，下轮从已完成的消息重放 |
 | `session.reset()` 或 `/clear` | 释放会话序列，仍可复用模型权重。请在生成结束后重置，回调中禁止重入同一个会话 |
@@ -418,7 +418,7 @@ CPP
 | --- | --- |
 | [Shape](src/core/shape.hpp) | 1～4 维，正整数维度，检查元素数与字节数溢出。拥有存储的张量按行连续排列，视图可以指定各轴步长 |
 | [投影权重](src/models/qwen35/decoder.cpp) | GGUF 的 `[输入, 输出]` 在内存中按 `[输出, 输入]` 解释，每行对应一个输出通道。合并多个投影时顺序追加整行，无需转置数据 |
-| [全注意力](src/models/qwen35/full_attention.cpp) | KV 的形状为 `[位置, KV 头, 特征]`。底层向量按需增长，每次追加完成后重新创建视图，避免扩容使指针失效 |
+| [全注意力](src/models/qwen35/full_attention.cpp) | KV 的形状为 `[位置, KV 头, 特征]`。M6 按位置分页存放，单页内的 KV 头和特征仍然连续 |
 | [DeltaNet](src/models/qwen35/delta_net.cpp) | 递推矩阵为 `[V 头, K 特征, V 特征]`。先按 V 头切出矩阵，再按 K 特征取行。卷积核宽度为 1 时，历史向量保持为空 |
 
 类型参数决定元素编码和设备。CPU 使用 `TensorView<const float>` 读权重，使用 `TensorView<float>` 写状态。一维 CPU 算子继续使用 `std::span`。`Float16` 和 `BFloat16` 分别保存两种 16 位编码，现有 GGUF 解码和 FP32 累加规则保持不变。`Device::cuda` 视图没有主机 `span()` 接口。设备分配与传输见 [CUDA Runtime 封装](src/backends/cuda/runtime.hpp)。
@@ -533,7 +533,7 @@ auto result = session.generate(prompt_ids);
 | [基础算子](src/backends/cuda/ops.cu) | RMSNorm、L2Norm、Softmax 按行归约。RoPE 仅旋转前缀，逐元素运算支持广播与带步长的输入 |
 | [全注意力](src/backends/cuda/attention.cu) | 拆分交错的 Q 和门，旋转 Q/K，按位置写入 KV，分组读取可见前缀 |
 | [DeltaNet](src/backends/cuda/delta_net.cu) | 每个通道维护卷积历史，每个 V 头独立按列更新递推矩阵，按 K 头数循环映射 |
-| [整模前向](src/models/qwen35/cuda_model.cpp) | 默认每块最多 32 个 token，投影和 FFN 成批计算，注意力依次更新状态。KV 按需扩容，重置时清空递推状态并从第 0 个位置覆盖 KV |
+| [整模前向](src/models/qwen35/cuda_model.cpp) | 默认每块最多 32 个 token，投影和 FFN 成批计算，注意力依次更新状态。按需添加 KV 页，重置时归还页和递推状态槽 |
 
 预填充块大小设为 1 可观察逐 token 路径。设置 `should_stop` 的请求会逐个处理提示词 ID，以便在每步之间检查取消。交互程序采用这条路径。基准测试的预填充和解码计时包含流同步，`peak_rss_mib` 只表示主机常驻内存，`--profile` 和多线程行并行仅供 CPU 使用。
 
@@ -591,6 +591,50 @@ while (engine.has_pending_requests()) {
 
 [多请求实验记录](bench/scheduling.md)给出实际批宽、数值对照、显存、延迟和吞吐测量方法。
 
+## M6 分页缓存与前缀复用
+
+CPU 和单卡 CUDA 默认使用分页 KV 和可回收的 DeltaNet 状态槽。一个模型实例持有一个[缓存池](src/models/qwen35/cache.hpp)，不同模型之间不共享。默认每页 16 个位置，页长最多为模型上下文长度。默认不限制缓存池字节数，跨请求前缀复用需要显式开启。
+
+### 一个分叉实验
+
+以下命令使用测试生成的微型模型，提交 3 个长度为 5 的提示词，其中前 4 个 ID 相同。
+
+```sh
+./build/lumen-bench build/tests/deep.gguf --num-requests 3 --batch-size 2 \
+    -p 5 -n 2 --shared-prefix 4 --page-tokens 2 --prefix-cache 4 \
+    --cache-mib 1 --trace-schedule -w 0 -r 1 -o json
+```
+
+第一条请求依次完成两页，分别在位置 2 和 4 留下快照。第二条请求从位置 4 恢复，只需计算最后一个提示词 ID。第三条请求同样命中。JSON 中 `cache.measured_hits` 为 2，`cache.measured_reused_tokens` 为 8。调度日志中的 `processed` 只统计本轮新计算的位置，`reused` 是整条请求的复用长度。
+
+### C++ 配置
+
+```cpp
+#include <lumen/cuda_backend.hpp>
+#include <lumen/engine.hpp>
+
+lumen::CacheOptions cache{
+    .page_tokens = 16,
+    .max_bytes = 192ULL * 1024 * 1024,
+    .max_prefixes = 4
+};
+lumen::Engine engine{lumen::make_cuda_backend(model_path, 32, cache)};
+auto first = engine.generate(prompt);
+auto second = engine.generate(prompt);
+const auto stats = engine.cache_stats();
+engine.clear_cache();
+```
+
+CPU 可用 `std::make_unique<lumen::CpuModel>(model_path, 1, cache)` 作为后端。CUDA 工厂的第二个参数为投影工作区行数，调度器的 `prefill_chunk` 控制每轮可处理的位置数，`page_tokens` 控制存储粒度。三者可以不同。
+
+- **分页 KV**。逻辑位置 t 落在第 `t / page_tokens` 页的第 `t % page_tokens` 行。每页包含所有全注意力层该区间的 K 和 V。[CPU](src/models/qwen35/full_attention.cpp) 和 [CUDA](src/backends/cuda/attention.cu) 直接按页读写，扩展上下文时只需新增页和更新页表。CPU 的 `layer()` 诊断接口按需拼出连续的 KV 视图。
+- **状态槽**。每条计算中的序列独占卷积历史和递推矩阵。每份快照额外占用一个槽，保存相同位置的线性注意力状态和各层最新隐藏向量。因此完整提示词命中时可以直接计算 logits。恢复时复制可变状态和隐藏向量，已完成的 KV 页共享只读，分叉后使用独立的新页。
+- **匹配规则**。会话优先使用仍然完整匹配的本地状态。新建或重置的序列按精确 ID 匹配最长的已存提示词前缀。仅在预填充完成整页时保存，未满一页的尾部重算。生成出的 ID 不会自动创建共享快照。每个请求从完整提示词初始化自己的采样器。
+- **释放和淘汰**。请求结束或取消后释放自己的页引用和状态槽。已发布的完整快照仍可使用。超过上限时淘汰最近最少使用的快照。最后一个引用释放后，页回到池中。`engine.clear_cache()` 删除快照、释放空闲缓冲区，保留活跃请求及累计统计。若输入不能在调用者间共享，应关闭跨请求复用或隔离模型实例。
+- **预算范围**。`max_bytes` 覆盖 KV 页和固定状态槽，包括池中空闲的缓冲区。权重、算子工作区、页表、提示词元数据和诊断副本另计。申请空间时先释放空闲缓冲区，再按需淘汰快照。放不下可选快照时跳过保存，放不下活跃状态时报告 `CacheExhausted`。批量解码在合并前逐请求预留缓存，预算不足的请求通过 `event.error` 报错，其他请求可继续。
+
+[实验记录](bench/cache.md)列出了缓存开销、命中收益和完整重放对照。
+
 ## 第一个可用版本
 
 **v0.1 在 CPU 上用一个 Qwen3.5-0.8B GGUF 文件完成单请求、纯文本、贪心生成。** 读者可以查看输入 token、逐层张量形状、状态占用和下一 token 的候选分数。保留这条参考路径，CUDA、量化和批处理都用它做对照。
@@ -641,7 +685,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | 递推矩阵 | 18 层 × 16 个 V 头 × 128 × 128 × 4 字节 | 18 MiB |
 | 卷积历史 | 18 层 × 3 步 × 6144 通道 × 4 字节 | 约 1.27 MiB |
 
-因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。当前 CPU 和 CUDA 后端均使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配还受容器容量影响。[4096 个位置的 CUDA 实验](eval/README.md#单卡-cuda-对照)同时记录了进程显存用量。
+因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。当前 CPU 和 CUDA 后端均使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配按整页计算。[4096 个位置的 CUDA 实验](eval/README.md#单卡-cuda-对照)同时记录了进程显存用量。
 
 ## 模块与所有权
 
@@ -692,7 +736,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ## 交付路线与验收
 
-详细范围与验收条件见[开发计划](ROADMAP.md)。当前已在 0.8B 上验证[多请求推理](#m5-多请求推理)，下一阶段候选是缓存管理。量化、CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
+详细范围与验收条件见[开发计划](ROADMAP.md)。当前已在 0.8B 上验证[多请求推理](#m5-多请求推理)和[分页缓存与前缀复用](#m6-分页缓存与前缀复用)。量化、CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
 
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
@@ -709,7 +753,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.7 · 基础张量与内存（已实现） | [张量与零拷贝视图](src/core/tensor.hpp)、[非连续布局与广播](#非连续布局与广播)，迁移 CPU 投影、KV 与 DeltaNet | 检查形状、借用和越界。两份 0.8B 权重重构前后逐层与全词表零容差回归通过 |
 | M4 · 单卡 CUDA（已实现） | [手写 CUDA 算子与分块预填充](#单卡-cuda-推理)，权重与状态常驻显存 | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 多请求推理（已实现） | 单请求分步执行、增量事件、连续批处理、分块调度与 CUDA 批量解码 | 对照独立执行，验证请求取消、槽位复用和状态隔离，测量排队时间、首 token 延迟和吞吐 |
-| M6 · 缓存管理（候选） | 分页 KV、DeltaNet 状态槽、内存预算与跨请求前缀复用 | 复用点的 KV、卷积历史和递推状态一致。覆盖资源不足、分叉和回收 |
+| M6 · 缓存管理（已实现） | 分页 KV、DeltaNet 状态槽、内存预算与跨请求前缀复用 | 复用点的 KV、卷积历史和递推状态一致。覆盖资源不足、分叉和回收 |
 | 暂缓 · 量化与模型适配 | 先用 0.8B Q4_1 验证，再支持 Q8_0、Q4_0 与 Q4_K_M 所需的混合编码 | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果 |
 
 ### 对照与性能测试
@@ -730,4 +774,4 @@ ctest --test-dir build -L cli --output-on-failure
 
 [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm/tree/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine) 的 `generate → step → schedule → run → postprocess` 适合讲清生成循环。[mini-sglang](https://github.com/sgl-project/mini-sglang/tree/9a91cfafe754aa85daee49998176275667eb58f2/python/minisgl/scheduler) 对 prefill、decode、请求表和缓存管理的拆分适合多请求阶段。两者的多卡通信和多进程服务层都不引入。
 
-Lumen 的前缀复用有一个额外条件。复用到位置 p 时，全注意力层的 KV、所有线性层的卷积历史和递推矩阵必须对应同一段前缀。当前只保留已计算前缀末尾的一套状态。前缀不匹配时从头重算，暂不保存中间检查点。
+Lumen 的前缀复用有一个额外条件。复用到位置 p 时，全注意力层的 KV、所有线性层的卷积历史和递推矩阵必须对应同一段前缀。默认仅保留会话末尾的本地状态。开启共享快照后，M6 可从匹配的整页边界恢复，再重放剩余的提示词。

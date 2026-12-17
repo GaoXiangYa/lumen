@@ -67,4 +67,4 @@ run_schedule_bench --batch-size 4
 - [测量循环](scheduled.cpp)使用同步的 `Engine::step()`，同一轮的所有事件在返回时一起计时。排队时间从提交算到首次安排该请求的轮次开始。TTFT 从提交算到交付首 token，ITL 按全部相邻输出间隔取平均。没有输出的请求不参与 TTFT，没有相邻输出时省略 ITL。
 - 多请求模式遵守 EOS，`-n` 为每条请求的上限。吞吐按实际输出总数和整组耗时计算，包含预填充、序列分配、输出投影和主机采样，模型加载单独计时。`request_outputs` 按提交顺序排列。省略 `--num-requests` 保留原有固定步数基准。
 - `peak_rss_mib` 是主机进程常驻内存最高值，本次三种模式均约 239 MiB。显存另按 PID 轮询 `nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits`，每次查询后等 80 ms。三组分别采样 66、66、64 次，可能遗漏瞬时峰值。
-- 以默认 32 行 CUDA 工作区为例，按[实际张量形状](../src/models/qwen35/cuda_model.cpp)计算，每条活跃序列约需 6.45 MiB 固定工作区，含逐层隐藏向量和 logits。另有 18 MiB 递推矩阵、约 1.27 MiB 卷积历史、每个已分配位置 24 KiB 的 KV 和 32 字节的注意力分数。KV 按容量增长，扩容时新旧缓冲区短暂共存。共享权重和运行库另计。
+- 以默认 32 行 CUDA 工作区为例，按[实际张量形状](../src/models/qwen35/cuda_model.cpp)计算，每条活跃序列约需 6.45 MiB 固定工作区，含逐层隐藏向量和 logits。另有 18 MiB 递推矩阵、约 1.27 MiB 卷积历史、每个已分配位置 24 KiB 的 KV 和 32 字节的注意力分数。这是 M5 连续 KV 布局的测量。M6 改用[分页和独立状态槽](cache.md)，共享权重和运行库仍另计。
