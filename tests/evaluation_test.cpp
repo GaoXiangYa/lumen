@@ -98,6 +98,32 @@ TEST(Evaluation, FollowsForcedIdsEvenWhenGreedyAndTopKDisagree) {
     EXPECT_EQ(report.steps[1].errors.max_absolute, 0.);
 }
 
+TEST(Evaluation, SeparatesTopKMembershipFromGreedyRankWithinTolerance) {
+    const SampleFile file{Sample::numeric};
+    CpuModel model{file.path()};
+    auto ref = record(model, {{0}, 8, 1, 2});
+    const auto check = [&] {
+        return evaluate(std::make_unique<CpuModel>(file.path()), ref, {20., 0.});
+    };
+    // The fixture ranks IDs 1, 2, 0. Change only the runner-up first.
+    auto& scores = ref.frames.front().scores;
+    std::swap(scores[2], scores[0]);
+    const auto membership = check();
+    EXPECT_FALSE(membership.steps.front().first_bad_id);
+    EXPECT_FALSE(membership.steps.front().top_k_match);
+    EXPECT_TRUE(membership.generation_match);
+    EXPECT_EQ(membership.first_difference, 1U);
+
+    // Restore the set and reverse its leaders, as observed on BF16.
+    std::swap(scores[2], scores[0]);
+    std::swap(scores[1], scores[2]);
+    const auto leader = check();
+    EXPECT_FALSE(leader.steps.front().first_bad_id);
+    EXPECT_TRUE(leader.steps.front().top_k_match);
+    EXPECT_FALSE(leader.generation_match);
+    EXPECT_EQ(leader.first_difference, 1U);
+}
+
 TEST(Evaluation, SupportsSampledScoresAndRejectsCorruptReferences) {
     const SampleFile file{Sample::numeric};
     CpuModel model{file.path()};
