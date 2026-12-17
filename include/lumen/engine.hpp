@@ -1,7 +1,8 @@
 #pragma once
 
-#include "cpu_model.hpp"
+#include "backend.hpp"
 
+#include <filesystem>
 #include <functional>
 
 namespace lumen {
@@ -33,14 +34,19 @@ struct GenerationResult {
 // One fresh sequence per request. Calls share model weights and must be serial.
 class Engine {
   public:
-    explicit Engine(const std::filesystem::path& path) : model_{path} {}
+    explicit Engine(std::unique_ptr<Backend> backend);
+    // Convenience constructor supplied by lumen_core. Uses the CPU GGUF backend.
+    explicit Engine(const std::filesystem::path& path);
 
-    [[nodiscard]] auto max_context() const -> std::size_t { return model_.max_context(); }
+    [[nodiscard]] auto backend_info() const noexcept -> const BackendInfo& { return info_; }
+
+    [[nodiscard]] auto max_context() const -> std::size_t { return info_.max_context; }
     [[nodiscard]] auto generate(std::span<const TokenId> prompt,
                                 const GenerationOptions& options = {}) -> GenerationResult;
 
   private:
-    CpuModel model_;
+    std::unique_ptr<Backend> backend_;
+    BackendInfo info_;
 };
 
 } // namespace lumen

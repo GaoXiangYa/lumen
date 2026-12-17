@@ -1,6 +1,6 @@
 #pragma once
 
-#include "token.hpp"
+#include "backend.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -20,15 +20,18 @@ struct CpuProfile {
 };
 
 // Sequences share the model's GGUF stream. Serialize calls that use the same model.
-class CpuModel {
+class CpuModel final : public Backend {
   public:
     explicit CpuModel(const std::filesystem::path& path, int threads = 1);
     [[nodiscard]] static auto max_threads() noexcept -> int;
-    ~CpuModel();
+    ~CpuModel() override;
     CpuModel(CpuModel&&) noexcept;
     auto operator=(CpuModel&&) noexcept -> CpuModel&;
     CpuModel(const CpuModel&) = delete;
     auto operator=(const CpuModel&) -> CpuModel& = delete;
+
+    [[nodiscard]] auto info() const -> BackendInfo override;
+    [[nodiscard]] auto create_sequence() -> std::unique_ptr<BackendSequence> override;
 
     [[nodiscard]] auto hidden_size() const -> std::size_t;
     [[nodiscard]] auto vocab_size() const -> std::size_t;
@@ -58,20 +61,21 @@ struct LayerTrace {
     std::span<const float> keys, values;
 };
 
-class CpuSequence {
+class CpuSequence final : public BackendSequence {
   public:
-    ~CpuSequence();
+    ~CpuSequence() override;
     CpuSequence(CpuSequence&&) noexcept;
     auto operator=(CpuSequence&&) noexcept -> CpuSequence&;
     CpuSequence(const CpuSequence&) = delete;
     auto operator=(const CpuSequence&) -> CpuSequence& = delete;
 
-    void step(TokenId id, CpuProfile* profile = nullptr);
+    void step(TokenId id) override { step(id, nullptr); }
+    void step(TokenId id, CpuProfile* profile);
     // Project the latest position on demand, without changing the residual stream
     // or caches. Requires a full sequence and at least one successful step.
-    [[nodiscard]] auto logits() const -> std::vector<float>;
-    void reset() noexcept;
-    [[nodiscard]] auto position() const -> std::size_t;
+    [[nodiscard]] auto logits() const -> std::vector<float> override;
+    void reset() noexcept override;
+    [[nodiscard]] auto position() const -> std::size_t override;
     [[nodiscard]] auto layer_count() const -> std::size_t;
     [[nodiscard]] auto layer(std::size_t index) const -> LayerTrace;
 

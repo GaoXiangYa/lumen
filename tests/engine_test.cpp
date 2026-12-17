@@ -1,3 +1,4 @@
+#include <lumen/cpu_model.hpp>
 #include <lumen/engine.hpp>
 
 #include "sample_file.hpp"
@@ -5,6 +6,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace lumen::test {
 namespace {
@@ -15,6 +17,34 @@ TEST(GreedySample, ChoosesFirstMaximumAndRejectsInvalidScores) {
          {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
         EXPECT_THROW((void)greedy_sample(std::array{1.F, x}), std::runtime_error);
     }
+}
+
+TEST(CpuBackend, AbstractSequencesResetAndMatchDirectGeneration) {
+    const SampleFile file{Sample::generation};
+    std::unique_ptr<Backend> backend = std::make_unique<CpuModel>(file.path());
+    const auto info = backend->info();
+    EXPECT_EQ(info.name, "cpu");
+    EXPECT_EQ(info.max_context, 16U);
+    EXPECT_EQ(info.eos_id, 261U);
+    const std::array<TokenId, 1> prompt{64};
+    auto a = backend->create_sequence();
+    auto b = backend->create_sequence();
+    a->prefill(prompt);
+    b->step(66);
+    EXPECT_EQ(greedy_sample(b->logits()), info.eos_id);
+    const auto scores = a->logits();
+    EXPECT_EQ(scores.size(), info.vocab_size);
+    EXPECT_EQ(greedy_sample(scores), 65U);
+    b->reset();
+    EXPECT_EQ(b->position(), 0U);
+    EXPECT_THROW((void)b->logits(), std::logic_error);
+    b->prefill(prompt);
+    EXPECT_EQ(b->logits(), scores);
+
+    Engine injected{std::move(backend)};
+    const auto result = injected.generate(prompt);
+    EXPECT_EQ(result.tokens, Engine{file.path()}.generate(prompt).tokens);
+    EXPECT_EQ(result.stop_reason, StopReason::eos);
 }
 
 TEST(Engine, ProjectsOnlyLastPromptPositionAndStopsBeforeFeedingBackEos) {

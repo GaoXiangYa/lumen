@@ -1,6 +1,3 @@
-find_package(GTest REQUIRED)
-include(GoogleTest)
-
 add_library(gguf_sample STATIC gguf_sample.cpp)
 target_compile_features(gguf_sample PUBLIC cxx_std_20)
 

@@ -18,7 +18,6 @@ function(lumen_add_ggufpp)
         URL_HASH SHA256=4d9b4ffc87b3970ba0c8f0b0364aced7dcd624f5795bed0da1dd8279f8d43877)
     FetchContent_MakeAvailable(ggufpp)
 endfunction()
-lumen_add_ggufpp()
 
 option(LUMEN_SANITIZERS "Enable ASan and UBSan on GCC or Clang" OFF)
 if(MSVC)
@@ -31,6 +30,25 @@ else()
     endif()
 endif()
 
+# An embedding application can supply its own backend and skip all model dependencies.
+option(LUMEN_RUNTIME_ONLY "Build only the backend-neutral generation runtime" OFF)
+add_library(lumen_runtime STATIC src/runtime/engine.cpp)
+add_library(lumen::runtime ALIAS lumen_runtime)
+target_compile_features(lumen_runtime PUBLIC cxx_std_20)
+target_include_directories(lumen_runtime PUBLIC include)
+
+if(BUILD_TESTING)
+    find_package(GTest REQUIRED)
+    include(GoogleTest)
+    add_executable(lumen_backend_tests tests/backend_test.cpp)
+    target_link_libraries(lumen_backend_tests PRIVATE lumen::runtime GTest::gtest_main)
+    gtest_discover_tests(lumen_backend_tests PROPERTIES LABELS unit)
+endif()
+if(LUMEN_RUNTIME_ONLY)
+    return()
+endif()
+
+lumen_add_ggufpp()
 add_library(lumen_core STATIC
     src/backends/cpu/ops.cpp
     src/backends/cpu/output_projection.cpp
@@ -42,10 +60,10 @@ add_library(lumen_core STATIC
     src/models/qwen35/decoder.cpp
     src/models/qwen35/full_attention.cpp
     src/models/qwen35/weights.cpp
-    src/runtime/engine.cpp)
+    src/runtime/default_backend.cpp)
 target_compile_features(lumen_core PUBLIC cxx_std_20)
 target_include_directories(lumen_core PUBLIC include PRIVATE src)
-target_link_libraries(lumen_core PRIVATE ggufpp::ggufpp)
+target_link_libraries(lumen_core PUBLIC lumen::runtime PRIVATE ggufpp::ggufpp)
 
 option(LUMEN_PACKED_PROJECTION "Cache 16-bit output weights for x86-64 SIMD projection" ON)
 if(LUMEN_PACKED_PROJECTION)

@@ -1,0 +1,52 @@
+#pragma once
+
+#include "token.hpp"
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace lumen {
+
+// Immutable for the lifetime of a loaded backend. Token IDs are in [0, vocab_size).
+struct BackendInfo {
+    std::string name;
+    std::size_t vocab_size{};
+    std::size_t max_context{};
+    std::optional<TokenId> eos_id;
+};
+
+// A request owns its sequence. Backend calls are synchronous and may throw.
+// After an error the engine discards the sequence.
+class BackendSequence {
+  public:
+    virtual ~BackendSequence() = default;
+
+    // Append one token, advancing position by one on success.
+    virtual void step(TokenId id) = 0;
+    // Equivalent to consecutive steps. Backends may process the prompt in blocks.
+    virtual void prefill(std::span<const TokenId> prompt) {
+        for (const auto id : prompt) {
+            step(id);
+        }
+    }
+    // Return one host FP32 score per vocabulary entry without advancing the sequence.
+    [[nodiscard]] virtual auto logits() const -> std::vector<float> = 0;
+    [[nodiscard]] virtual auto position() const -> std::size_t = 0;
+    virtual void reset() = 0;
+};
+
+// A loaded model, including any device resources shared by its sequences.
+// Serialize calls and keep the backend alive while using its sequences.
+class Backend {
+  public:
+    virtual ~Backend() = default;
+    [[nodiscard]] virtual auto info() const -> BackendInfo = 0;
+    // Each call creates an independent, empty sequence.
+    [[nodiscard]] virtual auto create_sequence() -> std::unique_ptr<BackendSequence> = 0;
+};
+
+} // namespace lumen

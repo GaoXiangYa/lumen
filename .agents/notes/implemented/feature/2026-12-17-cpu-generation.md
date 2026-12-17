@@ -12,6 +12,8 @@ Status: implemented
 
 `CpuSequence::step()` 只更新状态。`logits()` 复制完整主干最后一层的输出再做 RMSNorm 和投影，保留可重复读取的原始残差。把部分序列误作完整前向会报错。
 
+`Engine` 通过[后端接口](../architecture/2026-12-17-backend.md)创建独立序列，路径构造函数默认使用 CPU。
+
 `Engine::generate()` 按提示词与续写的总长度限制上下文。位置单独统计成功前向的次数。只有还需预测下一个 token 才回送刚选出的 ID。EOS 不写入输出或缓存。没有生成空间时，验证输入后立即返回，位置为零。
 
 `GenerationOptions::on_token` 在每个非 EOS 的 ID 进入结果后同步执行，先于下一步前向。它不依赖文本功能，调用者可以立即显示结果。`on_logits` 仍包括 EOS 的采样决策。仅从分数回调重新选 token 会把采样策略复制到应用。先生成完整回答再拆成片段也无法缩短首次显示的等待时间。

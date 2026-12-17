@@ -180,7 +180,7 @@ int main() {
 }
 ```
 
-从 [Engine::generate](src/runtime/engine.cpp) 可跟到 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。`on_token` 在选出每个非 EOS 的 ID 后同步调用。设置 `should_stop` 可以在预填充或解码步骤间取消请求，返回已发出的 ID 与 `StopReason::cancelled`。
+默认 CPU 路径从 [Engine::generate](src/runtime/engine.cpp) 通过 [BackendSequence](include/lumen/backend.hpp) 调用 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。`on_token` 在选出每个非 EOS 的 ID 后同步调用。设置 `should_stop` 可以在预填充或解码步骤间取消请求，返回已发出的 ID 与 `StopReason::cancelled`。
 
 ### M3.1 实验：用模型自带的聊天模板提问
 
@@ -256,6 +256,39 @@ model=Qwen3.5-0.8B-BF16.gguf
 
 - 对 0.8B 的 `248320 × 1024` 输出表，BF16 和 F16 缓存各需 485 MiB。F32 输出表、缺少指令支持的机器以及配置 `-DLUMEN_PACKED_PROJECTION=OFF` 的构建沿用每次按 128 行分块读取的低内存路径。
 - `load_ms` 不包含首次投影。用 `-w 0 -r 1 -n 1` 测首次投影，`-w 1 -r 5 -n 8` 测缓存复用。报告中的 `logits_ms` 为所有生成步骤的累计值，除以生成长度即可得到每次投影的平均耗时。
+
+### M3.3 实验：接入自己的推理后端
+
+[后端接口](include/lumen/backend.hpp)以 token ID 和完整词表的 FP32 分数为边界。外部系统可以保留自己的权重格式、设备和缓存管理，复用 Lumen 的贪心采样、长度限制、EOS、取消和流式回调。现有 `Engine{path}` 和 CLI 默认使用 CPU。
+
+| 接口 | 接入要求 |
+| --- | --- |
+| `Backend::info()` | 返回固定的后端名称、词表大小、最大上下文和可选 EOS ID。应用负责让分词器与后端词表匹配 |
+| `Backend::create_sequence()` | 为每次请求返回一个位置为 0 的独立序列。后端持有共享模型资源 |
+| `BackendSequence::step(id)`、`prefill(ids)` | 每个成功输入使位置加一。默认逐 token 预填充，也可覆盖为分块执行。请求设置了 `should_stop` 时引擎逐步调用 `step`，以便及时取消 |
+| `logits()`、`position()`、`reset()` | 返回当前步骤的主机侧分数，不推进位置。重置清空该序列的全部状态。发生异常后引擎丢弃当前序列 |
+
+完整构建中，链接 `lumen_core` 即可使用默认入口，也可以显式注入后端。引擎接管后端所有权。同一个引擎上的请求串行执行。
+
+```cpp
+#include <lumen/cpu_model.hpp>
+#include <lumen/engine.hpp>
+#include <memory>
+
+lumen::Engine engine{std::make_unique<lumen::CpuModel>("model.gguf")};
+```
+
+只使用自有后端时，在宿主 CMake 项目中设置 `LUMEN_RUNTIME_ONLY=ON` 和 `BUILD_TESTING=OFF`，通过 `add_subdirectory` 引入 Lumen，链接 `lumen::runtime`。该目标只提供注入式构造入口，不含 GGUF 加载、CPU 模型和文本组件。可运行[独立示例](examples/custom-backend/main.cpp)检查接入，构建方式见[示例 CMake 配置](examples/custom-backend/CMakeLists.txt)。
+
+```sh
+cmake -S examples/custom-backend -B build-custom-backend
+cmake --build build-custom-backend --parallel
+./build-custom-backend/custom_backend
+# 1
+# 2
+```
+
+示例使用四个 token 的转移表。输入 0 后依次生成 1、2、3，ID 3 是 EOS，因此回调只收到 1 和 2。替换示例中的模型与序列实现即可接入其他 C++ 推理系统。当前接口要求同步返回 logits，只有文本生成接口的系统无法直接接入。
 
 ### 0.8B 半精度权重与对照测试
 
@@ -357,7 +390,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | `src/core/` | `Buffer` 拥有内存，`TensorView` 借用数据并记录形状、布局、类型和设备。只实现模型用到的操作 |
 | `src/models/qwen35/` | 将 GGUF 映射为 `ModelConfig` 和只读 `Weights`，用普通 C++ 函数表达解码层和前向流程 |
 | `src/backends/cpu/`、`src/backends/cuda/` | 共享算子语义和形状约定。CPU 保留朴素参考实现，CUDA 用 cuBLAS 做矩阵乘，自写关键教学算子 |
-| `src/runtime/` | `Engine` 持有模型，`CpuSequence` 独占位置、KV、卷积和递推状态，后续按执行批次复用工作区 |
+| `src/runtime/` | `Engine` 持有 `Backend`，每个请求独占一个 `BackendSequence`。CPU 序列管理位置、KV、卷积和递推状态 |
 | `tests/`、`examples/`、`bench/` | 小张量单测、真实模型对照、逐层跟踪示例和分阶段性能测量 |
 
 遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)。文件、内存、CUDA stream 和 cuBLAS handle 用 RAII 管理，优先值语义和独占所有权。主机连续区间用 `std::span`，设备视图禁止主机解引用。显式传递请求状态，避免全局可变上下文。每个算子写明维度顺序、累加精度、是否允许原地修改。错误应给出层号、张量名、预期值和实际值。

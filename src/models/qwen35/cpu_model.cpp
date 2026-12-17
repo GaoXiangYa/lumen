@@ -71,6 +71,14 @@ CpuModel::~CpuModel() = default;
 CpuModel::CpuModel(CpuModel&&) noexcept = default;
 auto CpuModel::operator=(CpuModel&&) noexcept -> CpuModel& = default;
 
+auto CpuModel::info() const -> BackendInfo {
+    return {"cpu", vocab_size(), max_context(), eos_id()};
+}
+
+auto CpuModel::create_sequence() -> std::unique_ptr<BackendSequence> {
+    return std::make_unique<CpuSequence>(start_sequence());
+}
+
 auto CpuModel::hidden_size() const -> std::size_t { return impl_->config.hidden; }
 auto CpuModel::vocab_size() const -> std::size_t { return impl_->config.vocab; }
 auto CpuModel::max_context() const -> std::size_t { return impl_->config.max_context; }
