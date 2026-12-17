@@ -57,6 +57,32 @@ TEST(DeltaNet, MapsTiledValueHeadsAndKeepsTheirStatesIndependent) {
     EXPECT_LT(state.memory[3], state.memory[1]);
 }
 
+TEST(DeltaNet, StoresEachOuterProductByValueHeadKeyRowAndValueColumn) {
+    auto c = scalar_config();
+    c.state_dim = c.value_heads = 2;
+    c.conv_kernel = 1;
+    DeltaState state;
+    const Vector qkv{1, 0, 0, 1, 1, 2, 3, 4}, taps(8, 1), z(4, 1);
+    const Vector zeros(2), norm(2, 1), rate(2, -1);
+    const DeltaParameters params{taps, zeros, rate, norm};
+    // Q and K are orthogonal. K writes only to the second row of each head.
+    const auto first = delta_net(c, {qkv, z, zeros, zeros}, params, state);
+    EXPECT_EQ(first, Vector(4, 0));
+    ASSERT_EQ(state.memory.size(), 8U);
+    const float k = 0.73105858F / std::sqrt(0.73105858F * 0.73105858F + c.rms_epsilon);
+    const Vector expected{0, 0, 0.73105858F, 1.76159416F, 0, 0, 2.85772238F, 3.92805516F};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(state.memory[i], 0.5F * k * expected[i], 1e-6F);
+    }
+    const Vector next{0, 1, 0, 0, 0, 0, 0, 0};
+    const auto second = delta_net(c, {next, z, zeros, zeros}, params, state);
+    EXPECT_GT(second[1], second[0]);
+    EXPECT_GT(second[3], second[2]);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(state.memory[i], 0.25F * k * expected[i], 1e-6F);
+    }
+}
+
 TEST(DeltaNet, RejectsInvalidShapesBeforeChangingHistory) {
     DeltaState state;
     EXPECT_THROW((void)delta_net(scalar_config(), {}, {}, state), std::invalid_argument);

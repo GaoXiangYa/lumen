@@ -11,9 +11,10 @@ using cpu::Vector;
 
 auto causal_conv(Input raw, Input kernel, std::size_t width, Vector& history) -> Vector {
     const auto channels = raw.size();
+    const cpu::Matrix filters{kernel, {channels, width}};
     Vector output(channels);
     for (std::size_t c = 0; c < channels; ++c) {
-        const auto taps = kernel.subspan(c * width, width);
+        const auto taps = filters.slice(c).span();
         float sum = 0;
         for (std::size_t t = 0; t + 1 < width; ++t) {
             sum += history[t * channels + c] * taps[t];
@@ -30,11 +31,11 @@ auto causal_conv(Input raw, Input kernel, std::size_t width, Vector& history) ->
 
 // S <- decay * S; delta <- beta * (v - k^T S); S <- S + k delta^T.
 // Read from the updated matrix. Each column is an independent value feature.
-void update_head(Input q, Input k, Input v, float decay, float beta, std::span<float> memory,
+void update_head(Input q, Input k, Input v, float decay, float beta, TensorView<float> memory,
                  std::span<float> output) {
     Vector delta(v.size());
     for (std::size_t i = 0; i < k.size(); ++i) {
-        auto row = memory.subspan(i * v.size(), v.size());
+        auto row = memory.slice(i).span();
         for (std::size_t j = 0; j < v.size(); ++j) {
             row[j] *= decay;
             delta[j] += k[i] * row[j];
@@ -45,7 +46,7 @@ void update_head(Input q, Input k, Input v, float decay, float beta, std::span<f
     }
     const float scale = 1 / std::sqrt(static_cast<float>(q.size()));
     for (std::size_t i = 0; i < k.size(); ++i) {
-        auto row = memory.subspan(i * v.size(), v.size());
+        auto row = memory.slice(i).span();
         for (std::size_t j = 0; j < v.size(); ++j) {
             row[j] += k[i] * delta[j];
             output[j] += (q[i] * scale) * row[j];
@@ -57,40 +58,46 @@ void update_head(Input q, Input k, Input v, float decay, float beta, std::span<f
 auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w,
                DeltaState& state) -> Vector {
     const std::size_t dim = c.state_dim;
-    const auto channels = c.conv_channels();
+    const auto channels = x.qkv.size();
     const auto heads = c.value_heads;
     if (dim == 0 || !c.key_heads || !heads || !c.conv_kernel || heads % c.key_heads != 0 ||
-        x.qkv.size() != channels || x.z.size() != c.value_width() || x.beta.size() != heads ||
-        x.alpha.size() != heads || w.kernel.size() != c.conv_kernel * channels ||
+        channels != c.conv_channels() || x.z.size() != c.value_width() || x.beta.size() != heads ||
+        x.alpha.size() != heads || w.kernel.size() != Shape{channels, c.conv_kernel}.numel() ||
         w.dt_bias.size() != heads || w.decay_rate.size() != heads || w.norm.size() != dim) {
         throw std::invalid_argument("invalid DeltaNet input or weight shape");
     }
+    const Shape memory_shape{heads, dim, dim};
+    const Shape value_shape{heads, dim};
     state.history.resize((c.conv_kernel - 1) * channels);
-    state.memory.resize(heads * dim * dim);
+    state.memory.resize(memory_shape.numel());
+    const TensorView<float> memory{std::span{state.memory}, memory_shape};
 
     auto mixed = causal_conv(x.qkv, w.kernel, c.conv_kernel, state.history);
-    const auto key_width = c.key_heads * dim;
-    auto q = std::span{mixed}.first(key_width);
-    auto k = std::span{mixed}.subspan(key_width, key_width);
-    const auto v = Input{mixed}.subspan(2 * key_width);
-    for (std::size_t offset = 0; offset < key_width; offset += dim) {
-        cpu::l2_norm(q.subspan(offset, dim), c.rms_epsilon);
-        cpu::l2_norm(k.subspan(offset, dim), c.rms_epsilon);
+    const Shape qk_shape{2, c.key_heads, dim};
+    const TensorView<float> qk{std::span{mixed}.first(qk_shape.numel()), qk_shape};
+    const auto q = qk.slice(0);
+    const auto k = qk.slice(1);
+    const TensorView<const float> v{Input{mixed}.subspan(qk_shape.numel()), value_shape};
+    const TensorView<const float> gate{x.z, value_shape};
+    for (std::size_t h = 0; h < c.key_heads; ++h) {
+        cpu::l2_norm(q.slice(h).span(), c.rms_epsilon);
+        cpu::l2_norm(k.slice(h).span(), c.rms_epsilon);
     }
 
-    Vector result(v.size());
+    Vector result(value_shape.numel());
+    const TensorView<float> output{std::span{result}, value_shape};
     for (std::size_t h = 0; h < heads; ++h) {
         // GGUF conversion tiles the V heads in groups of K heads. For two K
         // heads and four V heads the corresponding K indices are 0, 1, 0, 1.
-        const auto offset = (h % c.key_heads) * dim;
+        const auto key_head = h % c.key_heads;
         const auto decay = std::exp(w.decay_rate[h] * cpu::softplus(x.alpha[h] + w.dt_bias[h]));
-        auto memory = std::span{state.memory}.subspan(h * dim * dim, dim * dim);
-        auto head = std::span{result}.subspan(h * dim, dim);
-        update_head(q.subspan(offset, dim), k.subspan(offset, dim), v.subspan(h * dim, dim), decay,
-                    cpu::sigmoid(x.beta[h]), memory, head);
+        auto head = output.slice(h).span();
+        const auto z = gate.slice(h).span();
+        update_head(q.slice(key_head).span(), k.slice(key_head).span(), v.slice(h).span(), decay,
+                    cpu::sigmoid(x.beta[h]), memory.slice(h), head);
         cpu::rms_norm(head, w.norm, c.rms_epsilon);
         for (std::size_t j = 0; j < dim; ++j) {
-            head[j] *= cpu::silu(x.z[h * dim + j]);
+            head[j] *= cpu::silu(z[j]);
         }
     }
     return result;
