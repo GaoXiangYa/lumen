@@ -141,5 +141,50 @@ TEST_F(CudaTest, GatedAttentionMatchesGroupedQueriesAndEveryCachedPosition) {
                                       5, 6, 10000, 1e-6F, stream),
                  std::invalid_argument);
 }
+
+TEST_F(CudaTest, DeltaNetMatchesRawHistoryAndAllRecurrentColumns) {
+    cuda::Stream stream;
+    for (const auto width : {1U, 4U}) {
+        qwen35::ModelConfig c{};
+        c.key_heads = 2;
+        c.value_heads = 4;
+        c.state_dim = 9;
+        c.conv_kernel = width;
+        c.rms_epsilon = 1e-6F;
+        qwen35::DeltaState ref;
+        const auto kernel = values(width * 72), bias = values(4), norm = values(9, 1);
+        const cpu::Vector rate(4, -0.6F);
+        Array k{{72, width}}, b{{4}}, r{{4}}, n{{9}}, packed{{108}}, ba{{8}}, out{{36}},
+            memory{{4, 9, 9}};
+        upload(k.view(), kernel, stream);
+        upload(b.view(), bias, stream);
+        upload(r.view(), rate, stream);
+        upload(n.view(), norm, stream);
+        cuda::zero(memory.view(), stream);
+        const cuda::DeltaWeights weights{k.view(), b.view(), r.view(), n.view()};
+        cuda::DeltaState state{std::nullopt, memory.view()};
+        std::optional<Array> history;
+        if (width > 1) {
+            history.emplace(Shape{width - 1, 72});
+            state.history = history->view();
+            cuda::zero(*state.history, stream);
+        }
+        for (int t = 0; t < 6; ++t) {
+            const auto data = values(108, static_cast<float>(t)),
+                       params = values(8, static_cast<float>(t));
+            const cpu::Input x{data}, p{params};
+            const auto expected =
+                qwen35::delta_net(c, {x.first(72), x.last(36), p.first(4), p.last(4)},
+                                  {kernel, bias, rate, norm}, ref);
+            upload(packed.view(), data, stream);
+            upload(ba.view(), params, stream);
+            cuda::delta_net(packed.view(), ba.view(), weights, state, out.view(), 2, 1e-6F, stream);
+            near(download(out.view(), stream), expected);
+            near(download(memory.view(), stream), ref.memory);
+            if (history)
+                near(download(*state.history, stream), ref.history);
+        }
+    }
+}
 } // namespace
 } // namespace lumen::test
