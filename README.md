@@ -21,7 +21,7 @@ export LUMEN_MODEL=/path/to/Qwen3.5-0.8B-BF16.gguf
 
 | 操作 | 效果 |
 | --- | --- |
-| `/clear` | 清空本次对话历史，保留系统提示词和思考模式 |
+| `/clear` | 清空本次对话历史和序列缓存，保留系统提示词和思考模式 |
 | `/thinking on`、`/thinking off`、`/thinking auto` | 开启、关闭思考或采用模型模板默认值 |
 | 生成时按 Ctrl+C | 取消当前轮，继续对话。已显示的部分回答不写入历史 |
 | `/help` | 显示命令 |
@@ -29,7 +29,7 @@ export LUMEN_MODEL=/path/to/Qwen3.5-0.8B-BF16.gguf
 
 用 `-s` 设置系统提示词，`-p` 指定开场问题，`-n` 限制每轮新 token 数（默认 256），`-c` 限制总上下文。管道输入按行提问，标准输出只写回答，提示和诊断写到标准错误。原有的 `lumen chat` 适合一次性请求。
 
-同一进程复用模型、分词器和已解析模板。每轮重新渲染并预填充完整历史，暂不跨轮复用 KV 和递推状态。长对话的首个 token 会等得更久，上下文不足时可用 `/clear` 重新开始。
+每轮重新渲染完整历史并分词。当已计算的 ID 与新提示词的开头完全一致时，`lumen-cli` 只预填充新增部分。用 `--show-reuse` 在标准错误查看[每轮复用量](#m35-实验观察跨轮复用)。上下文不足时可用 `/clear` 重新开始。
 
 ## 构建与试用
 
@@ -164,7 +164,7 @@ model=Qwen3.5-0.8B-BF16.gguf
 - `generate --context N` 限制提示词与续写的总 token 数，默认取模型上下文上限，缓存按需增长。空提示词、超长提示词和越界 ID 会报错。提示词正好占满上下文时返回空结果。生成长度和上下文同时到达上限时报告 `max_new_tokens`。
 - 例如上述第二条命令完成了 5 次前向，3 个提示词 token 加上前 2 个新 token。最后一个新 token 无需再写入缓存。若一开始就没有生成额度，前向次数为 0。
 
-[Engine](include/lumen/engine.hpp) 为每次请求创建独立序列，串行请求可复用同一份权重。以下代码只需要 ID 接口。
+[Engine::generate](include/lumen/engine.hpp) 为每次请求创建独立序列，串行请求可复用同一份权重。以下代码只需要 ID 接口。
 
 ```cpp
 #include <lumen/engine.hpp>
@@ -180,7 +180,7 @@ int main() {
 }
 ```
 
-默认 CPU 路径从 [Engine::generate](src/runtime/engine.cpp) 通过 [BackendSequence](include/lumen/backend.hpp) 调用 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。`on_token` 在选出每个非 EOS 的 ID 后同步调用。设置 `should_stop` 可以在预填充或解码步骤间取消请求，返回已发出的 ID 与 `StopReason::cancelled`。
+默认 CPU 路径从 [Engine::generate](src/runtime/engine.cpp) 进入[会话生成循环](src/runtime/session.cpp)，通过 [BackendSequence](include/lumen/backend.hpp) 调用 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。`on_token` 在选出每个非 EOS 的 ID 后同步调用。设置 `should_stop` 可以在预填充或解码步骤间取消请求，返回已发出的 ID 与 `StopReason::cancelled`。
 
 ### M3.1 实验：用模型自带的聊天模板提问
 
@@ -264,11 +264,11 @@ model=Qwen3.5-0.8B-BF16.gguf
 | 接口 | 接入要求 |
 | --- | --- |
 | `Backend::info()` | 返回固定的后端名称、词表大小、最大上下文和可选 EOS ID。应用负责让分词器与后端词表匹配 |
-| `Backend::create_sequence()` | 为每次请求返回一个位置为 0 的独立序列。后端持有共享模型资源 |
+| `Backend::create_sequence()` | 为首次执行前向的会话创建位置为 0 的独立序列。后端持有共享模型资源 |
 | `BackendSequence::step(id)`、`prefill(ids)` | 每个成功输入使位置加一。默认逐 token 预填充，也可覆盖为分块执行。请求设置了 `should_stop` 时引擎逐步调用 `step`，以便及时取消 |
 | `logits()`、`position()`、`reset()` | 返回当前步骤的主机侧分数，不推进位置。重置清空该序列的全部状态。发生异常后引擎丢弃当前序列 |
 
-完整构建中，链接 `lumen_core` 即可使用默认入口，也可以显式注入后端。引擎接管后端所有权。同一个引擎上的请求串行执行。
+完整构建中，链接 `lumen_core` 即可使用默认入口，也可以显式注入后端。引擎接管后端，已创建的会话也持有后端，因此可以在引擎释放后继续使用。共享同一后端的调用须串行执行。
 
 ```cpp
 #include <lumen/cpu_model.hpp>
@@ -328,6 +328,54 @@ const auto result = engine.generate(prompt, options);
 
 想单独观察候选概率，可以调用 [sampling_distribution](include/lumen/sampler.hpp)。它只计算分布，不消耗随机数。启用重复惩罚时，将按时间顺序排列的历史 ID 作为第三个参数传入。对照[手算示例](ROADMAP.md#m34-采样系统)和[单元测试](tests/sampler_test.cpp)可检查过滤顺序。
 
+### M3.5 实验：观察跨轮复用
+
+运行默认测试后，可以用两层微型 GGUF 观察预填充。以下命令将回答写到标准输出，复用统计写到标准错误。
+
+```sh
+printf 'x\ny\n' | ./build/lumen-cli build/tests/session.gguf --show-reuse
+# 第一轮回答 bc，统计 [reused=0 prefill=3]
+# 第二轮回答 bc，统计 [reused=5 prefill=4]
+```
+
+第一轮提示词有 3 个 ID。模型依次预测 b、c、EOS。为了预测 EOS，它已经处理过 b 和 c，所以后端位置是 5。第二轮模板保留这 5 个 ID，9 个提示词 ID 中只需再计算 4 个。加上 `-n 1` 重跑时，第一轮预测 b 就停止，b 尚未回送。第二轮统计变为 `[reused=3 prefill=5]`。
+
+C++ 调用方每轮都传入**完整提示词 ID**。下面使用同一个测试文件的输入，省去聊天模板和分词步骤。
+
+```cpp
+#include <lumen/engine.hpp>
+#include <array>
+
+int main() {
+    lumen::Engine engine{"build/tests/session.gguf"};
+    auto session = engine.start_session();
+    const std::array<lumen::TokenId, 3> first{87, 261, 64};
+    const std::array<lumen::TokenId, 9> next{87, 261, 64, 65, 66, 261, 88, 261, 64};
+    const auto a = session.generate(first);
+    const auto b = session.generate(next);
+    session.reset();
+    return a.position == 5 && b.reused_tokens == 5 && session.position() == 0 ? 0 : 1;
+}
+```
+
+[Session](src/runtime/session.cpp) 保存已经成功前向的 ID。每轮按完整提示词重新初始化采样器，固定种子和重复惩罚的行为与 `Engine::generate` 一致。多个会话共享权重，各自独占序列。单次调用 `Engine::generate` 仍使用临时会话。
+
+| 情况 | 会话的处理方式 |
+| --- | --- |
+| 已计算的全部 ID 都匹配新提示词开头 | 只处理后缀。后缀为空时直接用当前位置的 logits |
+| 历史缩短、模板清理思考段或 BPE 合并改变了已计算的 ID | 重置整个序列，完整预填充 |
+| 输入非法、超出上下文、没有生成额度 | 前向开始前结束，保留已有缓存。无额度时结果的 `position` 为 0，可用 `session.position()` 查看保留的位置 |
+| 生成中取消、后端或回调抛出异常 | 释放序列。取消时结果保留已输出的 ID 和中断位置。交互程序不提交这一轮，下轮从已完成的消息重放 |
+| `session.reset()` 或 `/clear` | 释放会话序列，仍可复用模型权重。请在生成结束后重置，回调中禁止重入同一个会话 |
+
+以下实验中，模板会清理旧回答前的思考标记，第二轮统计为 `[reused=0 prefill=9]`。真实模型能否复用同样取决于模板和分词结果。
+
+```sh
+printf '/thinking on\nx\n/thinking off\ny\n' | ./build/lumen-cli build/tests/session.gguf --show-reuse
+```
+
+`GenerationResult` 末尾新增 `reused_tokens`。使用结构化绑定读取结果时需绑定四个字段，也可按成员名读取。
+
 ### 0.8B 半精度权重与对照测试
 
 [WeightReader](src/io/weight_reader.cpp) 读取每个张量的类型。GGUF 的 `f16` 表示 IEEE FP16。嵌入、解码层与低内存投影按最多 16,384 个元素分块将半精度转换到 FP32，F32 张量直接读取。启用半精度投影缓存时保留原始 16 位数据，在计算时转换。CPU 运算与 KV 缓存仍使用 FP32。
@@ -361,6 +409,7 @@ done
 使用 [llama.cpp 781dbc5ac](https://github.com/ggml-org/llama.cpp/commit/781dbc5ac98921dbdb5e5b2ec5b7a50960e937d4) 离线生成参考值。CPU 4 线程，FP32 KV，上下文 512，关闭 Flash Attention，逐个输入 ID。提示词为 `114033,134780,96948`，随后两端都输入参考端贪心选出的 ID。
 
 - 对每份文件分别比较了 34 个位置上各 248,320 个 logits。每个位置的贪心 ID 和 Top-5 集合都与对应参考值相同，独立生成的 32 个新 token 也逐项一致。这组结论仅适用于上述样本与输入。
+- `SessionSuffixMatchesFullVocabularyReplay` 在第二轮对照增量执行与完整重放的全词表 logits、输出 ID 和停止原因。
 - `DefaultAndTopOneMatchGreedyContinuation` 检查默认参数和正温度 Top-K=1 在同一个提示词下是否生成参考的前 5 个 ID。
 - `FullDecoderOnFixedGreedyHistory` 保留前 5 次生成决策的对照数据。每步校验贪心 ID、Top-5 集合，以及这 5 个 ID、ID 0 和 EOS 的原始分数，抽样分数的绝对容差为 0.05。
 
@@ -429,7 +478,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | `src/core/` | `Buffer` 拥有内存，`TensorView` 借用数据并记录形状、布局、类型和设备。只实现模型用到的操作 |
 | `src/models/qwen35/` | 将 GGUF 映射为 `ModelConfig` 和只读 `Weights`，用普通 C++ 函数表达解码层和前向流程 |
 | `src/backends/cpu/`、`src/backends/cuda/` | 共享算子语义和形状约定。CPU 保留朴素参考实现，CUDA 用 cuBLAS 做矩阵乘，自写关键教学算子 |
-| `src/runtime/` | `Engine` 持有 `Backend`，每个请求独占一个 `BackendSequence`。序列管理位置、KV、卷积和递推状态。[采样模块](src/runtime/sampler.cpp)根据后端返回的 logits 选择下一个 ID |
+| `src/runtime/` | `Engine` 和各个 `Session` 共享 `Backend`，每个会话独占一个 `BackendSequence`。序列管理位置、KV、卷积和递推状态。[采样模块](src/runtime/sampler.cpp)根据后端返回的 logits 选择下一个 ID |
 | `tests/`、`examples/`、`bench/` | 小张量单测、真实模型对照、逐层跟踪示例和分阶段性能测量 |
 
 遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)。文件、内存、CUDA stream 和 cuBLAS handle 用 RAII 管理，优先值语义和独占所有权。主机连续区间用 `std::span`，设备视图禁止主机解引用。显式传递请求状态，避免全局可变上下文。每个算子写明维度顺序、累加精度、是否允许原地修改。错误应给出层号、张量名、预期值和实际值。
@@ -465,7 +514,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ## 交付路线与验收
 
-详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，下一阶段实现跨轮会话复用。同步积累正确性用例，单卡 CUDA 从小张量对照开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
+详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，下一阶段完善正确性评估，单卡 CUDA 从小张量对照开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
 
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
@@ -477,7 +526,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.2 · CPU 性能基准（已完成） | `lumen-bench`、预热与重复测量、分阶段计时、表格和 JSON 报告 | 验证统计公式、重置与边界条件。对照两种半精度权重下单线程、多线程与普通生成的输出 ID |
 | M3.3 · 后端抽象（已完成） | 可注入的 `Backend`、独立请求序列、`lumen::runtime` 和外部 CMake 示例 | 不依赖 GGUF 即可运行自定义后端。对照默认与显式 CPU 入口，验证预填充、取消、流式回调和错误恢复 |
 | M3.4 · 采样系统（已实现） | [采样模块](include/lumen/sampler.hpp)支持贪心、Temperature、Top-K、Top-P、Min-P、重复惩罚和随机种子 | 手算候选分布，检查固定种子复现和默认贪心回归 |
-| M3.5 · 会话管理 | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
+| M3.5 · 会话管理（已实现） | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
 | M3.6 · 正确性评估 | 固定历史和参考版本，逐步比较不同后端与精度 | 报告误差、首个差异位置与候选 ID，验证异常可检出 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先用 0.8B Q4_1 验证，再支持 Q8_0、Q4_0 与 Q4_K_M 所需的混合编码 | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。量化读取可在 M4 前独立开展 |
@@ -501,4 +550,4 @@ ctest --test-dir build -L cli --output-on-failure
 
 [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm/tree/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine) 的 `generate → step → schedule → run → postprocess` 适合讲清生成循环。[mini-sglang](https://github.com/sgl-project/mini-sglang/tree/9a91cfafe754aa85daee49998176275667eb58f2/python/minisgl/scheduler) 对 prefill、decode、请求表和缓存管理的拆分适合多请求阶段。两者的多卡通信和多进程服务层都不引入。
 
-Lumen 的前缀复用有一个额外条件。复用到位置 p 时，全注意力层的 KV、所有线性层的卷积历史和递推矩阵必须对应同一段前缀。若缺少匹配的状态快照，就从更早的完整检查点重算。先完成请求隔离，再做这项实验。
+Lumen 的前缀复用有一个额外条件。复用到位置 p 时，全注意力层的 KV、所有线性层的卷积历史和递推矩阵必须对应同一段前缀。当前只保留已计算前缀末尾的一套状态。前缀不匹配时从头重算，暂不保存中间检查点。

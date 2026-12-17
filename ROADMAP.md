@@ -1,13 +1,14 @@
 # Lumen 开发计划
 
-**M3.4 采样系统已实现**，下一步是 **M3.5 会话与跨轮复用**。开发期间同步积累 **M3.6 正确性评估**用例，作为 CUDA 与量化整模验收的依据。
+**M3.5 会话与跨轮复用已实现**，下一步是 **M3.6 正确性评估**。先固定 CPU 参考数据，再将逐步对照流程用于 CUDA 和量化整模验收。
 
 范围限定为 C++20、GGUF、CPU 与单卡 CUDA。先用 Qwen3.5 Dense 0.8B 文本主干讲清推理流程，再依次验证 2B、4B、9B。27B、多卡与 HTTP 服务不排期。
 
 ## 当前能力
 
 - M0～M3 已打通 GGUF 检查、分词、权重读取、逐层跟踪与单请求贪心生成。M3.1 支持 GGUF 聊天模板和多轮流式对话，M3.2 提供 [CPU 基准及输出投影实测](bench/cpu-projection.md)。
-- M3.3 通过 [Backend 和 BackendSequence](include/lumen/backend.hpp) 分离模型与请求状态。默认实现为 CPU，另有[独立 C++ 接入示例](examples/custom-backend/main.cpp)。引擎当前按请求创建序列，聊天历史每轮重新渲染并完整预填充。
+- M3.3 通过 [Backend 和 BackendSequence](include/lumen/backend.hpp) 分离模型与请求状态。默认实现为 CPU，另有[独立 C++ 接入示例](examples/custom-backend/main.cpp)。
+- M3.4 支持请求级采样。M3.5 支持[跨轮复用与完整重放](README.md#m35-实验观察跨轮复用)，通过 `lumen-cli --show-reuse` 观察预填充量。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序
@@ -38,11 +39,16 @@ cmake --build build-runtime --parallel
 ctest --test-dir build-runtime --output-on-failure
 ```
 
-### M3.5 会话与上下文
+### M3.5 会话与上下文（已实现）
 
-提供可跨轮持有序列的 `Session`，保留现有单次 `Engine::generate`。记录实际已送入后端的 ID，区分已输出但尚未回送的最后一个 token。每轮重新渲染模板并比较 ID 前缀。只有完整匹配时才复用已有状态。模板清理历史思考段、取消或改写历史导致不匹配时，先支持重置并重放。
+[Session](include/lumen/engine.hpp) 跨轮持有序列，`Engine::generate` 保留独立请求语义。只复用已成功前向且与新提示词完全匹配的前缀。模板改写、分词结果变化或历史缩短时重置并重放。运行中取消和异常会释放序列，下一次使用完整输入恢复。
 
-**验收**　对相同消息分别执行增量和完整预填充，比较各轮 logits、生成 ID 和停止原因。覆盖切换思考模式、上下文溢出、取消、清空、重试和两个会话交错运行。全注意力 KV、DeltaNet 卷积窗口和递推矩阵必须对应同一前缀。任何一类状态不能恢复时都要重新计算。
+| 验收项 | 覆盖范围 |
+| --- | --- |
+| [运行时](tests/backend_test.cpp) | 检查真实前向次数、未回送的末尾 ID、EOS、上下文、空额度、取消、异常及重试 |
+| [CPU](tests/cpu_sequence_test.cpp) 与[交错会话](tests/engine_test.cpp) | 八层微型模型逐层核对隐藏向量、KV、卷积窗口和递推矩阵。对比多轮 logits、输出 ID、位置和停止原因 |
+| [聊天模板](tests/chat_template_test.cpp) 与[交互程序](tests/interactive.cmake) | 验证正常复用、切换思考模式、历史重编码、清空和上下文超限后重试 |
+| [完整 0.8B](tests/reference_test.cpp) | `SessionSuffixMatchesFullVocabularyReplay` 已编译，待使用两份匹配的完整 GGUF 执行 |
 
 ### M3.6 推理正确性评估
 
