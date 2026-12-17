@@ -35,6 +35,12 @@ struct GenerationResult {
 
 using RequestId = std::uint64_t;
 
+struct SchedulerOptions {
+    std::size_t max_sequences = 4;
+    std::size_t max_batched_tokens = 128; // Forwarded positions per round.
+    std::size_t prefill_chunk = 32;       // Per request per round.
+};
+
 struct GenerationRequest {
     std::vector<TokenId> prompt;
     GenerationOptions options{};
@@ -84,9 +90,9 @@ class Session {
 // Calls on one backend, including all sessions, must be serial.
 class Engine {
   public:
-    explicit Engine(std::unique_ptr<Backend> backend);
+    explicit Engine(std::unique_ptr<Backend> backend, SchedulerOptions scheduler = {});
     // Convenience constructor supplied by lumen_core. Uses the CPU GGUF backend.
-    explicit Engine(const std::filesystem::path& path);
+    explicit Engine(const std::filesystem::path& path, SchedulerOptions scheduler = {});
 
     Engine(const Engine&) = delete;
     auto operator=(const Engine&) -> Engine& = delete;

@@ -77,6 +77,88 @@ class TestBackend final : public Backend {
 };
 
 constexpr std::array<TokenId, 2> prompt{0, 1};
+
+TEST(Scheduler, AdmitsShortPromptsAndReusesFreedSlotsWithoutAllocatingForWaiters) {
+    Calls calls;
+    calls.fixed_logits = {0, 1, 0};
+    auto backend = std::make_unique<TestBackend>(calls);
+    backend->metadata.max_context = 32;
+    Engine engine{std::move(backend), {2, 4, 3}};
+    GenerationOptions one;
+    one.max_new_tokens = 1;
+    const auto a = engine.submit(std::vector<TokenId>(12, 0));
+    const auto b = engine.submit(std::array<TokenId, 1>{1}, one);
+    const auto c = engine.submit(prompt);
+    const auto d = engine.submit(prompt);
+    EXPECT_EQ(calls.created, 0);
+    const auto first = engine.step();
+    ASSERT_EQ(first.size(), 2U);
+    EXPECT_EQ(first[0].id, a);
+    EXPECT_EQ(first[0].processed, 3U);
+    EXPECT_FALSE(first[0].token);
+    EXPECT_EQ(first[1].id, b);
+    EXPECT_EQ(first[1].processed, 1U);
+    EXPECT_EQ(first[1].token, 1U);
+    EXPECT_TRUE(first[1].finished());
+    EXPECT_EQ(calls.created, 2);
+    EXPECT_EQ(calls.destroyed, 1);
+    EXPECT_TRUE(engine.cancel(d));
+    const auto second = engine.step();
+    ASSERT_EQ(second.size(), 3U);
+    EXPECT_EQ(second[0].id, d);
+    EXPECT_EQ(second[0].stop_reason, StopReason::cancelled);
+    EXPECT_EQ(second[1].position, 6U);
+    EXPECT_EQ(second[2].id, c);
+    EXPECT_EQ(second[2].position, 1U);
+    EXPECT_TRUE(engine.cancel(a));
+    EXPECT_EQ(calls.destroyed, 2);
+    const auto third = engine.step();
+    ASSERT_EQ(third.size(), 2U);
+    EXPECT_EQ(third[0].position, 6U);
+    EXPECT_EQ(third[1].token, 1U);
+    EXPECT_EQ(calls.created, 3);
+    EXPECT_TRUE(engine.cancel(c));
+    const auto last = engine.step();
+    ASSERT_EQ(last.size(), 1U);
+    EXPECT_EQ(last[0].phase, Phase::decode);
+    EXPECT_FALSE(engine.has_pending_requests());
+    EXPECT_EQ(calls.created, calls.destroyed);
+}
+
+TEST(Scheduler, RotatesWhenBudgetIsSmallerThanActiveCount) {
+    Calls calls;
+    calls.fixed_logits = {1, 0, 0};
+    Engine engine{std::make_unique<TestBackend>(calls), {3, 1, 4}};
+    const auto a = engine.submit(prompt);
+    const auto b = engine.submit(std::array<TokenId, 1>{0});
+    const auto c = engine.submit(prompt);
+    for (auto id : {a, b, c, a, b, c}) {
+        const auto round = engine.step();
+        ASSERT_EQ(round.size(), 1U);
+        EXPECT_EQ(round[0].id, id);
+        EXPECT_EQ(round[0].processed, 1U);
+    }
+    while (engine.has_pending_requests())
+        EXPECT_EQ(engine.step().size(), 1U);
+}
+
+TEST(Scheduler, RejectsZeroLimitsAndSkipsEmptyBudgetsEvenWhenFull) {
+    Calls calls;
+    for (const auto limits :
+         {SchedulerOptions{0, 1, 1}, SchedulerOptions{1, 0, 1}, SchedulerOptions{1, 1, 0}})
+        EXPECT_THROW((void)(Engine{std::make_unique<TestBackend>(calls), limits}),
+                     std::invalid_argument);
+    Engine engine{std::make_unique<TestBackend>(calls), {1, 1, 1}};
+    (void)engine.submit(prompt);
+    GenerationOptions zero;
+    zero.context = 2;
+    const auto empty = engine.submit(prompt, zero);
+    const auto events = engine.step();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].id, empty);
+    EXPECT_EQ(events[0].stop_reason, StopReason::context);
+    EXPECT_EQ(calls.created, 1);
+}
 TEST(EngineQueue, OwnsInputsAndReturnsAUniqueFinalEventAfterMoving) {
     Calls calls;
     Engine original{std::make_unique<TestBackend>(calls)};

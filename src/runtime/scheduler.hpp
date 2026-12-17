@@ -7,11 +7,13 @@ namespace lumen::runtime {
 
 class Scheduler {
   public:
-    Scheduler(std::shared_ptr<Backend> backend, const BackendInfo& info)
-        : backend_{std::move(backend)}, info_{info} {}
+    Scheduler(std::shared_ptr<Backend> backend, const BackendInfo& info, SchedulerOptions options);
+    auto options() const noexcept -> SchedulerOptions { return options_; }
     auto submit(std::span<const TokenId> prompt, const GenerationOptions& options) -> RequestId;
     auto cancel(RequestId id) -> bool;
-    bool pending() const noexcept { return !active_.empty(); }
+    bool pending() const noexcept {
+        return !active_.empty() || !waiting_.empty() || !completed_.empty();
+    }
     auto step() -> std::vector<RequestOutput>;
     void require_idle() const;
 
@@ -28,7 +30,10 @@ class Scheduler {
     };
     std::shared_ptr<Backend> backend_;
     BackendInfo info_;
-    std::list<Request> active_;
+    SchedulerOptions options_;
+    std::list<Request> waiting_, active_;
+    std::vector<RequestOutput> completed_;
+
     RequestId next_ = 1;
     bool running_ = false;
 };

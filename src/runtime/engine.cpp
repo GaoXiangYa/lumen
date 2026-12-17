@@ -8,7 +8,8 @@
 
 namespace lumen {
 
-Engine::Engine(std::unique_ptr<Backend> backend) : backend_{std::move(backend)} {
+Engine::Engine(std::unique_ptr<Backend> backend, SchedulerOptions scheduler)
+    : backend_{std::move(backend)} {
     if (!backend_) {
         throw std::invalid_argument("engine requires a backend");
     }
@@ -18,7 +19,7 @@ Engine::Engine(std::unique_ptr<Backend> backend) : backend_{std::move(backend)} 
         (info_.eos_id && *info_.eos_id >= info_.vocab_size)) {
         throw std::invalid_argument("invalid backend metadata");
     }
-    scheduler_ = std::make_unique<runtime::Scheduler>(backend_, info_);
+    scheduler_ = std::make_unique<runtime::Scheduler>(backend_, info_, scheduler);
 }
 
 Engine::~Engine() = default;
@@ -37,7 +38,7 @@ auto Engine::step() -> std::vector<RequestOutput> { return scheduler_->step(); }
 auto Engine::generate_batch(std::span<const GenerationRequest> requests)
     -> std::vector<GenerationResult> {
     scheduler_->require_idle();
-    runtime::Scheduler batch{backend_, info_};
+    runtime::Scheduler batch{backend_, info_, scheduler_->options()};
     std::vector<GenerationResult> results(requests.size());
     // This private queue assigns consecutive IDs starting at one.
     for (const auto& request : requests)
