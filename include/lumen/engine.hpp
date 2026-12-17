@@ -39,6 +39,7 @@ struct SchedulerOptions {
     std::size_t max_sequences = 4;
     std::size_t max_batched_tokens = 128; // Forwarded positions per round.
     std::size_t prefill_chunk = 32;       // Per request per round.
+    bool batch_decode = true;             // Disable for the interleaved reference path.
 };
 
 struct GenerationRequest {
@@ -55,6 +56,7 @@ struct RequestOutput {
     Phase phase{};
     std::size_t processed{}; // Input positions consumed in this round.
     std::size_t position{};
+    std::size_t decode_batch_size{}; // Zero for prefill or no forward pass.
     std::optional<TokenId> token;
     std::optional<StopReason> stop_reason;
     std::exception_ptr error;

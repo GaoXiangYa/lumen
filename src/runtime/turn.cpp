@@ -67,31 +67,48 @@ bool Turn::cancelled() {
     return done_;
 }
 
+auto Turn::begin_decode() -> std::optional<DecodeInput> {
+    if (!decoding() || cancelled())
+        return std::nullopt;
+    return DecodeInput{*state_.sequence, result.tokens.back()};
+}
+
+void Turn::finish_decode() {
+    state_.prefix.push_back(result.tokens.back());
+    check_position();
+    result.position = state_.prefix.size();
+    sample();
+}
+
 void Turn::advance(Backend& backend, std::size_t budget) {
-    if (done_ || !budget || cancelled())
+    if (done_ || !budget)
+        return;
+    if (decoding()) {
+        if (const auto row = begin_decode()) {
+            row->sequence.step(row->token);
+            finish_decode();
+        }
+        return;
+    }
+    if (cancelled())
         return;
     if (!started_)
         prepare(backend);
     auto& [sequence, prefix] = state_;
-    if (decoding()) {
-        sequence->step(result.tokens.back());
-        prefix.push_back(result.tokens.back());
-    } else {
-        const auto suffix = prompt_.subspan(prefix.size());
-        const auto block = suffix.first(std::min(budget, suffix.size()));
-        if (options_.should_stop) {
-            for (const auto id : block) {
-                if (cancelled())
-                    return;
-                sequence->step(id);
-                prefix.push_back(id);
-                result.position = prefix.size();
-                check_position();
-            }
-        } else if (!block.empty()) {
-            sequence->prefill(block);
-            prefix.insert(prefix.end(), block.begin(), block.end());
+    const auto suffix = prompt_.subspan(prefix.size());
+    const auto block = suffix.first(std::min(budget, suffix.size()));
+    if (options_.should_stop) {
+        for (const auto id : block) {
+            if (cancelled())
+                return;
+            sequence->step(id);
+            prefix.push_back(id);
+            result.position = prefix.size();
+            check_position();
         }
+    } else if (!block.empty()) {
+        sequence->prefill(block);
+        prefix.insert(prefix.end(), block.begin(), block.end());
     }
     check_position();
     result.position = prefix.size();

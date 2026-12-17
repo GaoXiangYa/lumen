@@ -82,6 +82,8 @@ struct Model final : Backend {
         return {"cuda", static_cast<std::size_t>(config.vocab), config.max_context, eos};
     }
     auto create_sequence() -> std::unique_ptr<BackendSequence> override;
+    auto decode_capacity() const noexcept -> std::size_t override { return chunk; }
+    void decode_batch(std::span<const DecodeInput> rows) override;
 };
 
 struct State {
@@ -148,7 +150,7 @@ class Sequence final : public BackendSequence {
                 x = rows;
             }
             for (std::size_t i = 0; i < states_.size(); ++i)
-                x = forward(model_.layers[i], states_[i], x);
+                x = forward(i, x);
             stream_.synchronize();
             position_ += n;
             last_row_ = n - 1;
@@ -175,6 +177,8 @@ class Sequence final : public BackendSequence {
     }
 
   private:
+    friend struct Model;
+
     void reserve_kv(std::size_t required) {
         if (required <= capacity_)
             return;
@@ -206,7 +210,14 @@ class Sequence final : public BackendSequence {
             cuda::matmul(weights, x, result, stream_);
     }
 
-    auto forward(const Weights& w, State& state, cuda::Input x) -> cuda::Input {
+    // Prefill rows are consecutive positions of this sequence. Decode rows
+    // instead name distinct sequences, each at its own current position.
+    auto forward(std::size_t layer, cuda::Input x,
+                 std::span<Sequence* const> owners = {}) -> cuda::Input {
+        const auto& w = model_.layers[layer];
+        const auto owner = [&](std::size_t t) -> Sequence& {
+            return owners.empty() ? *this : *owners[t];
+        };
         const auto n = x.shape()[0];
         const auto rows = [n](Array& a) { return a.view().strided_slice(0, 0, n); };
         // Linear and full attention have different widths. Pack their scratch
@@ -214,7 +225,8 @@ class Sequence final : public BackendSequence {
         const auto scratch = [n](Array& a, std::size_t width) {
             return a.view().strided_slice(0, 0, n * width).reshape({n, width});
         };
-        const auto norm = rows(norm_), hidden = rows(state.hidden), residual = rows(residual_);
+        const auto norm = rows(norm_), hidden = rows(states_[layer].hidden),
+                   residual = rows(residual_);
         cuda::rms_norm(x, w.attn_norm.view(), norm, c_.rms_epsilon, stream_);
         const auto attn = scratch(attention_, w.output.shape()[1]);
 
@@ -225,23 +237,30 @@ class Sequence final : public BackendSequence {
             const auto ba = rows(beta_alpha_);
             project(linear->qkv_gate.view(), norm, packed);
             project(linear->beta_alpha.view(), norm, ba);
-            cuda::DeltaState delta{std::nullopt, state.memory->view()};
-            if (state.history)
-                delta.history = state.history->view();
             const cuda::DeltaWeights weights{linear->kernel.view(), linear->dt_bias.view(),
                                              linear->decay_rate.view(), linear->norm.view()};
-            for (std::size_t t = 0; t < n; ++t)
+            for (std::size_t t = 0; t < n; ++t) {
+                auto& state = owner(t).states_[layer];
+                cuda::DeltaState delta{std::nullopt, state.memory->view()};
+                if (state.history)
+                    delta.history = state.history->view();
                 cuda::delta_net(packed.slice(t), ba.slice(t), weights, delta, attn.slice(t),
                                 c_.key_heads, c_.rms_epsilon, stream_);
+            }
         } else {
             const auto& full = std::get<Weights::Full>(w.attention);
             const auto packed = scratch(packed_, full.qkv.shape()[0]);
             project(full.qkv.view(), norm, packed);
-            const cuda::FullState kv{state.keys->view(), state.values->view(), scores_->view()};
-            for (std::size_t t = 0; t < n; ++t)
+            for (std::size_t t = 0; t < n; ++t) {
+                auto& seq = owner(t);
+                auto& state = seq.states_[layer];
+                const cuda::FullState kv{state.keys->view(), state.values->view(),
+                                         seq.scores_->view()};
+                const auto position = owners.empty() ? position_ + t : seq.position_;
                 cuda::full_attention(packed.slice(t), full.q_norm.view(), full.k_norm.view(), kv,
-                                     attn.slice(t), position_ + t, c_.rotary_dim, c_.rope_base,
+                                     attn.slice(t), position, c_.rotary_dim, c_.rope_base,
                                      c_.rms_epsilon, stream_);
+            }
         }
         project(w.output.view(), attn, residual);
         cuda::binary(cuda::Binary::add, residual, x, residual, stream_);
@@ -266,6 +285,44 @@ class Sequence final : public BackendSequence {
     std::optional<Array> scores_;
     std::size_t position_{}, capacity_{}, last_row_{};
 };
+
+void Model::decode_batch(std::span<const DecodeInput> rows) {
+    if (rows.empty() || rows.size() > chunk)
+        throw std::invalid_argument("CUDA batch size outside workspace capacity");
+    std::vector<Sequence*> owners;
+    owners.reserve(rows.size());
+    for (const auto& row : rows) {
+        auto* seq = dynamic_cast<Sequence*>(&row.sequence);
+        if (!seq || &seq->model_ != this || std::ranges::find(owners, seq) != owners.end())
+            throw std::invalid_argument("expected distinct sequences from this CUDA model");
+        if (row.token >= config.vocab || seq->position_ >= config.max_context)
+            throw std::out_of_range("invalid CUDA decode token or position");
+        owners.push_back(seq);
+    }
+    for (auto* seq : owners)
+        seq->reserve_kv(seq->position_ + 1);
+
+    // Previous calls are synchronous. Borrow the first sequence's scratch
+    // and stream until every row is written back, without a second workspace.
+    auto& work = *owners.front();
+    auto inputs = work.embeddings_.view().strided_slice(0, 0, rows.size());
+    for (std::size_t row = 0; row < rows.size(); ++row)
+        cuda::copy(inputs.slice(row), embedding.view().slice(rows[row].token), work.stream_);
+    cuda::Input x = inputs;
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        x = work.forward(layer, x, owners);
+        // Preserve each sequence's most recent hidden vector for logits and
+        // layer diagnostics, even if the next batch has a different order.
+        for (std::size_t row = 1; row < rows.size(); ++row)
+            cuda::copy(owners[row]->states_[layer].hidden.view().slice(0), x.slice(row),
+                       work.stream_);
+    }
+    work.stream_.synchronize();
+    for (auto* seq : owners) {
+        ++seq->position_;
+        seq->last_row_ = 0;
+    }
+}
 
 auto Model::create_sequence() -> std::unique_ptr<BackendSequence> {
     return std::make_unique<Sequence>(*this);

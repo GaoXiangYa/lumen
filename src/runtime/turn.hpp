@@ -22,6 +22,9 @@ class Turn {
     [[nodiscard]] bool done() const { return done_; }
     [[nodiscard]] bool decoding() const { return !done_ && !result.tokens.empty(); }
     void advance(Backend& backend, std::size_t budget);
+    // The scheduler may combine the forward passes between these calls.
+    auto begin_decode() -> std::optional<DecodeInput>;
+    void finish_decode();
     void cancel();
     GenerationResult result{};
 

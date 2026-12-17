@@ -248,6 +248,111 @@ TEST_F(CudaTest, ChunkedPromptMatchesStepsIncludingGrowthAndTail) {
     EXPECT_THROW((void)make_cuda_backend(file.path(), 0), std::invalid_argument);
 }
 
+TEST_F(CudaTest, BatchDecodePreservesIndependentRowsAcrossReorderingAndKvGrowth) {
+    SampleFile file{Sample::deep_decoder};
+    auto gpu = make_cuda_backend(file.path(), 4);
+    std::vector<std::unique_ptr<BackendSequence>> batch, reference;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::vector<TokenId> ids(2 * i + 2, static_cast<TokenId>(i % 3));
+        batch.push_back(gpu->create_sequence());
+        reference.push_back(gpu->create_sequence());
+        batch.back()->prefill(ids);
+        reference.back()->prefill(ids);
+    }
+    ASSERT_EQ(gpu->decode_capacity(), 4U);
+    const std::array<DecodeInput, 2> duplicate{{{*batch[0], 0}, {*batch[0], 1}}};
+    EXPECT_THROW(gpu->decode_batch(duplicate), std::invalid_argument);
+    EXPECT_EQ(batch[0]->position(), 2U);
+    for (const auto& indices :
+         std::vector<std::vector<std::size_t>>{{2, 0, 3, 1}, {1, 2}, {3}, {0, 3, 1, 2}}) {
+        std::vector<DecodeInput> rows;
+        for (const auto i : indices) {
+            const auto id = static_cast<TokenId>((i + batch[i]->position()) % 3);
+            reference[i]->step(id);
+            rows.push_back({*batch[i], id});
+        }
+        gpu->decode_batch(rows);
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            EXPECT_EQ(batch[i]->position(), reference[i]->position());
+            near(batch[i]->logits(), reference[i]->logits(), 1e-4F);
+            const auto actual = cuda_hidden_layers(*batch[i]);
+            const auto expected = cuda_hidden_layers(*reference[i]);
+            ASSERT_EQ(actual.size(), expected.size());
+            for (std::size_t layer = 0; layer < actual.size(); ++layer)
+                near(actual[layer], expected[layer], 1e-4F);
+        }
+    }
+}
+
+TEST_F(CudaTest, SchedulerMergesDecodeAndSurvivesEarlyCompletion) {
+    SampleFile file{Sample::deep_decoder};
+    Engine engine{make_cuda_backend(file.path(), 4)};
+    std::vector<GenerationRequest> inputs{{{0}}, {{1, 0}}, {{0, 1, 0}}, {{1}}};
+    std::vector<GenerationResult> expected;
+    for (auto& input : inputs) {
+        input.options.max_new_tokens = 2 + expected.size();
+        expected.push_back(engine.generate(input.prompt, input.options));
+        (void)engine.submit(input.prompt, input.options);
+    }
+    std::vector<std::vector<TokenId>> tokens(inputs.size());
+    std::size_t widest = 0, finished = 0;
+    while (engine.has_pending_requests()) {
+        for (const auto& event : engine.step()) {
+            ASSERT_FALSE(event.error);
+            widest = std::max(widest, event.decode_batch_size);
+            auto i = event.id - 1;
+            if (event.token)
+                tokens.at(i).push_back(*event.token);
+            if (event.finished()) {
+                ++finished;
+                EXPECT_EQ(event.stop_reason, expected[i].stop_reason);
+                EXPECT_EQ(tokens[i], expected[i].tokens);
+            }
+        }
+    }
+    EXPECT_EQ(finished, inputs.size());
+    EXPECT_GE(widest, 2U);
+}
+
+#ifdef LUMEN_TEST_MODEL
+TEST_F(CudaTest, RealBatchMatchesIndependentGreedyHistories) {
+    Engine engine{make_cuda_backend(LUMEN_TEST_MODEL)};
+    std::vector<GenerationRequest> requests{{{114033, 134780, 96948}},
+                                            {{9419, 11, 1814, 0}},
+                                            {{109266, 3709, 43, 26994}},
+                                            {{114033, 134780, 96948, 114033, 134780, 96948}}};
+    std::vector<GenerationResult> expected;
+    std::vector<std::vector<cpu::Vector>> reference(requests.size());
+    float maximum = 0;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        auto& request = requests[i];
+        request.options.on_logits = [&, i](auto, auto scores) {
+            reference[i].emplace_back(scores.begin(), scores.end());
+        };
+        expected.push_back(engine.generate(request.prompt, request.options));
+        request.options.on_logits = [&, i](std::size_t pos, auto scores) {
+            const auto& ref = reference[i].at(pos - requests[i].prompt.size());
+            ASSERT_EQ(ref.size(), scores.size());
+            for (std::size_t j = 0; j < ref.size(); ++j) {
+                const auto delta = std::abs(ref[j] - scores[j]);
+                if (!(delta <= 0.002F + 0.0002F * std::abs(ref[j])))
+                    FAIL() << "request " << i << " position " << pos << " logit " << j;
+                maximum = std::max(maximum, delta);
+            }
+        };
+    }
+    const auto actual = engine.generate_batch(requests);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        EXPECT_EQ(actual[i].tokens, expected[i].tokens);
+        EXPECT_EQ(actual[i].stop_reason, expected[i].stop_reason);
+        EXPECT_EQ(actual[i].position, expected[i].position);
+        RecordProperty("decisions_" + std::to_string(i), static_cast<int>(reference[i].size()));
+    }
+    RecordProperty("max_abs", std::to_string(maximum));
+}
+#endif
+
 TEST_F(CudaTest, CancelledSessionReplaysBeforeResuming) {
     SampleFile file{Sample::deep_decoder};
     Engine engine{make_cuda_backend(file.path(), 3)};

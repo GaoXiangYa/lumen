@@ -40,6 +40,11 @@ class BackendSequence {
     virtual void reset() = 0;
 };
 
+struct DecodeInput {
+    BackendSequence& sequence;
+    TokenId token;
+};
+
 // A loaded model, including any device resources shared by its sequences.
 // Serialize calls and keep the backend alive while using its sequences.
 class Backend {
@@ -48,6 +53,14 @@ class Backend {
     [[nodiscard]] virtual auto info() const -> BackendInfo = 0;
     // Each call creates an independent, empty sequence.
     [[nodiscard]] virtual auto create_sequence() -> std::unique_ptr<BackendSequence> = 0;
+
+    // Opt in by advertising capacity > 1. Each row advances a distinct
+    // sequence of this model by one position. On failure discard all rows.
+    [[nodiscard]] virtual auto decode_capacity() const noexcept -> std::size_t { return 1; }
+    virtual void decode_batch(std::span<const DecodeInput> rows) {
+        for (const auto& row : rows)
+            row.sequence.step(row.token);
+    }
 };
 
 } // namespace lumen

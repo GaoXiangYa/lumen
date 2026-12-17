@@ -63,6 +63,16 @@ class TestBackend final : public Backend {
     explicit TestBackend(Calls& calls) : calls_{calls} {}
     BackendInfo metadata{"test", 3, 8, 2};
     bool return_null = false;
+    std::size_t capacity = 1;
+    bool fail_batch = false;
+    auto decode_capacity() const noexcept -> std::size_t override { return capacity; }
+    void decode_batch(std::span<const DecodeInput> rows) override {
+        if (fail_batch) {
+            rows.front().sequence.step(rows.front().token);
+            throw std::runtime_error("partial batch");
+        }
+        Backend::decode_batch(rows);
+    }
     auto info() const -> BackendInfo override { return metadata; }
     auto create_sequence() -> std::unique_ptr<BackendSequence> override {
         ++calls_.created;
@@ -77,6 +87,48 @@ class TestBackend final : public Backend {
 };
 
 constexpr std::array<TokenId, 2> prompt{0, 1};
+
+TEST(Scheduler, DiscardsAPartialDeviceBatchAndCompletesTheUnaffectedTail) {
+    Calls calls;
+    auto model = std::make_unique<TestBackend>(calls);
+    model->capacity = 2;
+    model->fail_batch = true;
+    Engine engine{std::move(model)};
+    for (int i = 0; i < 3; ++i)
+        (void)engine.submit(prompt);
+    EXPECT_EQ(engine.step().size(), 3U);
+    const auto last = engine.step();
+    ASSERT_EQ(last.size(), 3U);
+    EXPECT_TRUE(last[0].error);
+    EXPECT_TRUE(last[1].error);
+    EXPECT_EQ(last[2].decode_batch_size, 1U);
+    EXPECT_EQ(last[2].stop_reason, StopReason::eos);
+    EXPECT_EQ(calls.destroyed, 3);
+    EXPECT_FALSE(engine.has_pending_requests());
+}
+
+TEST(Scheduler, CancellingOneDecodeBeforeBatchingPreservesOtherRows) {
+    Calls calls;
+    auto model = std::make_unique<TestBackend>(calls);
+    model->capacity = 4;
+    Engine engine{std::move(model)};
+    bool stop = false;
+    GenerationOptions options;
+    options.should_stop = [&] { return stop; };
+    (void)engine.submit(prompt);
+    (void)engine.submit(prompt, options);
+    (void)engine.submit(prompt);
+    EXPECT_EQ(engine.step().size(), 3U);
+    stop = true;
+    const auto last = engine.step();
+    ASSERT_EQ(last.size(), 3U);
+    EXPECT_EQ(last[0].decode_batch_size, 2U);
+    EXPECT_EQ(last[1].stop_reason, StopReason::cancelled);
+    EXPECT_EQ(last[1].processed, 0U);
+    EXPECT_FALSE(last[1].token);
+    EXPECT_EQ(last[2].decode_batch_size, 2U);
+    EXPECT_EQ(calls.steps.size(), 8U);
+}
 
 TEST(Scheduler, AdmitsShortPromptsAndReusesFreedSlotsWithoutAllocatingForWaiters) {
     Calls calls;

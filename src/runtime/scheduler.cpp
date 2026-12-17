@@ -55,6 +55,36 @@ bool Scheduler::cancel(RequestId id) {
     return false;
 }
 
+namespace {
+struct PendingDecode {
+    Turn& turn;
+    RequestOutput& event;
+};
+
+void decode(Backend& backend, std::span<const DecodeInput> rows,
+            std::span<PendingDecode> requests) {
+    try {
+        if (rows.size() == 1)
+            rows.front().sequence.step(rows.front().token);
+        else
+            backend.decode_batch(rows);
+    } catch (...) {
+        // The device might have advanced only some rows. None can be retried.
+        for (auto& request : requests)
+            request.event.error = std::current_exception();
+        return;
+    }
+    for (auto& [turn, event] : requests) {
+        event.decode_batch_size = rows.size();
+        try {
+            turn.finish_decode();
+        } catch (...) {
+            event.error = std::current_exception();
+        }
+    }
+}
+} // namespace
+
 auto Scheduler::step() -> std::vector<RequestOutput> {
     require_idle();
     while (!waiting_.empty() && active_.size() < options_.max_sequences)
@@ -64,39 +94,69 @@ auto Scheduler::step() -> std::vector<RequestOutput> {
     // Rotate served requests behind skipped ones when the budget is smaller.
     auto remaining = options_.max_batched_tokens;
     const auto count = std::min(active_.size(), remaining);
-    completed_.reserve(completed_.size() + count);
+    std::vector<std::size_t> emitted;
+    emitted.reserve(count);
+    std::vector<DecodeInput> rows;
+    std::vector<PendingDecode> requests;
+    rows.reserve(count);
+    requests.reserve(count);
+    const auto offset = completed_.size();
+    completed_.reserve(offset + count);
     std::vector<RequestOutput> events;
     events.swap(completed_);
     running_ = true;
-    for (auto left = count; left; --left) {
-        const auto it = active_.begin();
+    const auto capacity = options_.batch_decode ? backend_->decode_capacity() : 1U;
+    auto it = active_.begin();
+    for (auto left = count; left; --left, ++it) {
         auto& turn = it->turn;
         auto& out = events.emplace_back();
         out.id = it->id;
         out.phase = turn.decoding() ? Phase::decode : Phase::prefill;
-        const auto before = turn.result.position;
-        const auto emitted = turn.result.tokens.size();
+        out.position = turn.result.position;
+        emitted.push_back(turn.result.tokens.size());
         const auto budget = turn.decoding()
                                 ? 1U
                                 : std::min({options_.prefill_chunk, remaining - (left - 1),
-                                            it->input.prompt.size() - before});
+                                            it->input.prompt.size() - out.position});
         remaining -= budget;
         try {
-            turn.advance(*backend_, budget);
-            if (turn.result.tokens.size() != emitted)
-                out.token = turn.result.tokens.back();
-            if (turn.done())
-                out.stop_reason = turn.result.stop_reason;
+            if (turn.decoding() && capacity > 1) {
+                if (const auto row = turn.begin_decode()) {
+                    rows.push_back(*row);
+                    requests.push_back({turn, out});
+                }
+            } else {
+                turn.advance(*backend_, budget);
+                if (out.phase == Phase::decode && turn.result.position > out.position)
+                    out.decode_batch_size = 1;
+            }
         } catch (...) {
-            // A broken callback or sequence must not drop another request's event.
             out.error = std::current_exception();
         }
+    }
+
+    for (std::size_t start = 0; start < rows.size();) {
+        const auto n = std::min(capacity, rows.size() - start);
+        decode(*backend_, std::span{rows}.subspan(start, n), std::span{requests}.subspan(start, n));
+        start += n;
+    }
+
+    // Report in scheduled order even when prefill and decode ran separately.
+    for (std::size_t i = 0; i < count; ++i) {
+        auto& out = events[offset + i];
+        auto& turn = active_.front().turn;
+        out.processed = turn.result.position - out.position;
         out.position = turn.result.position;
-        out.processed = out.position - before;
+        if (!out.error) {
+            if (turn.done())
+                out.stop_reason = turn.result.stop_reason;
+            if (turn.result.tokens.size() > emitted[i])
+                out.token = turn.result.tokens.back();
+        }
         if (out.finished())
-            active_.erase(it);
+            active_.pop_front();
         else
-            active_.splice(active_.end(), active_, it);
+            active_.splice(active_.end(), active_, active_.begin());
     }
     running_ = false;
     return events;
