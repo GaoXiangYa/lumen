@@ -1,4 +1,5 @@
 // This target links only lumen::runtime. No model files or CPU implementation.
+#include "runtime/turn.hpp"
 #include <lumen/engine.hpp>
 
 #include <gtest/gtest.h>
@@ -76,6 +77,29 @@ class TestBackend final : public Backend {
 };
 
 constexpr std::array<TokenId, 2> prompt{0, 1};
+
+TEST(Turn, PausesAtPromptBoundariesAndOnlyFeedsBackPendingPredictions) {
+    Calls calls;
+    TestBackend backend{calls};
+    runtime::SequenceState state;
+    GenerationOptions options;
+    runtime::Turn turn{state, backend.metadata, prompt, options};
+    turn.advance(backend, 0);
+    EXPECT_EQ(calls.created, 0);
+    turn.advance(backend, 1);
+    EXPECT_EQ(turn.result.position, 1U);
+    EXPECT_TRUE(turn.result.tokens.empty());
+    turn.advance(backend, 1);
+    ASSERT_TRUE(turn.decoding());
+    EXPECT_EQ(turn.result.tokens, (std::vector<TokenId>{1}));
+    EXPECT_EQ(state.prefix.size(), 2U);
+    turn.advance(backend, 4);
+    EXPECT_TRUE(turn.done());
+    EXPECT_EQ(turn.result.stop_reason, StopReason::eos);
+    turn.advance(backend, 1);
+    EXPECT_EQ(calls.steps, (std::vector<TokenId>{0, 1, 1}));
+    EXPECT_EQ(calls.prefills, 2);
+}
 
 TEST(Session, ReusesOnlyForwardedTokensAndSkipsEmptyPrefills) {
     Calls calls;

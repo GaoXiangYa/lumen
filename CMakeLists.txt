@@ -35,6 +35,7 @@ option(LUMEN_RUNTIME_ONLY "Build only the backend-neutral generation runtime" OF
 add_library(lumen_runtime STATIC
     src/runtime/engine.cpp
     src/runtime/session.cpp
+    src/runtime/turn.cpp
     src/runtime/sampler.cpp)
 add_library(lumen::runtime ALIAS lumen_runtime)
 target_compile_features(lumen_runtime PUBLIC cxx_std_20)
@@ -44,6 +45,7 @@ if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     include(GoogleTest)
     add_executable(lumen_backend_tests tests/backend_test.cpp tests/sampler_test.cpp)
+    target_include_directories(lumen_backend_tests PRIVATE src)
     target_link_libraries(lumen_backend_tests PRIVATE lumen::runtime GTest::gtest_main)
     gtest_discover_tests(lumen_backend_tests PROPERTIES LABELS unit)
 endif()
