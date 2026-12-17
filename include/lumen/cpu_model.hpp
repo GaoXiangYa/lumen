@@ -2,6 +2,7 @@
 
 #include "token.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -12,10 +13,17 @@ namespace lumen {
 
 class CpuSequence;
 
+// Optional cumulative wall times for disjoint parts of step(). No clocks on the default path.
+struct CpuProfile {
+    using Duration = std::chrono::duration<double, std::milli>;
+    Duration embedding{}, attention_projections{}, delta_net{}, full_attention{}, ffn{};
+};
+
 // Sequences share the model's GGUF stream. Serialize calls that use the same model.
 class CpuModel {
   public:
-    explicit CpuModel(const std::filesystem::path& path);
+    explicit CpuModel(const std::filesystem::path& path, int threads = 1);
+    [[nodiscard]] static auto max_threads() noexcept -> int;
     ~CpuModel();
     CpuModel(CpuModel&&) noexcept;
     auto operator=(CpuModel&&) noexcept -> CpuModel&;
@@ -58,7 +66,7 @@ class CpuSequence {
     CpuSequence(const CpuSequence&) = delete;
     auto operator=(const CpuSequence&) -> CpuSequence& = delete;
 
-    void step(TokenId id);
+    void step(TokenId id, CpuProfile* profile = nullptr);
     // Project the latest position on demand, without changing the residual stream
     // or caches. Requires a full sequence and at least one successful step.
     [[nodiscard]] auto logits() const -> std::vector<float>;

@@ -46,6 +46,12 @@ target_compile_features(lumen_core PUBLIC cxx_std_20)
 target_include_directories(lumen_core PUBLIC include PRIVATE src)
 target_link_libraries(lumen_core PRIVATE ggufpp::ggufpp)
 
+# Row parallelism is opt-in per model. Serial inference also builds without OpenMP.
+find_package(OpenMP QUIET COMPONENTS CXX)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(lumen_core PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
 option(LUMEN_TOKENIZER "Build Qwen3.5 text support with ICU" ON)
 if(LUMEN_TOKENIZER)
     find_package(ICU REQUIRED COMPONENTS uc i18n)

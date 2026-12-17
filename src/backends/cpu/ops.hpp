@@ -10,7 +10,8 @@ namespace lumen::cpu {
 using Input = std::span<const float>;
 using Vector = std::vector<float>;
 
-[[nodiscard]] auto matvec(Input weights, Input input) -> Vector;
+[[nodiscard]] auto matvec(Input weights, Input input, int threads = 1) -> Vector;
+void matvec_into(Input weights, Input input, std::span<float> output, int threads);
 [[nodiscard]] auto sigmoid(float x) -> float;
 [[nodiscard]] auto silu(float x) -> float;
 [[nodiscard]] auto softplus(float x) -> float;

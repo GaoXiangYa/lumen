@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 
@@ -18,15 +19,36 @@ auto sum_squares(Input x) -> float {
 }
 } // namespace
 
-auto matvec(Input weights, Input input) -> Vector {
-    if (input.empty() || weights.empty() || weights.size() % input.size() != 0) {
-        throw std::invalid_argument("matrix rows must match the input width");
+void matvec_into(Input weights, Input input, std::span<float> output, int threads) {
+    if (input.empty() || weights.empty() || weights.size() % input.size() != 0 ||
+        weights.size() / input.size() != output.size()) {
+        throw std::invalid_argument("matrix rows must match the input width and output length");
     }
-    Vector output(weights.size() / input.size());
-    for (auto& value : output) {
-        value = std::inner_product(input.begin(), input.end(), weights.begin(), 0.0F);
-        weights = weights.subspan(input.size());
+    const auto dot = [&](std::size_t i) {
+        const auto row = weights.subspan(i * input.size(), input.size());
+        output[i] = std::inner_product(input.begin(), input.end(), row.begin(), 0.0F);
+    };
+    // Parallelize independent rows, keeping the reduction order within each row.
+#ifdef _OPENMP
+    if (threads > 1) {
+        const auto rows = std::ssize(output);
+#pragma omp parallel for schedule(static) num_threads(threads)
+        for (std::ptrdiff_t i = 0; i < rows; ++i) {
+            dot(static_cast<std::size_t>(i));
+        }
+        return;
     }
+#else
+    (void)threads; // CpuModel rejects thread counts other than one in this build.
+#endif
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        dot(i);
+    }
+}
+
+auto matvec(Input weights, Input input, int threads) -> Vector {
+    Vector output(input.empty() ? 0 : weights.size() / input.size());
+    matvec_into(weights, input, output, threads);
     return output;
 }
 

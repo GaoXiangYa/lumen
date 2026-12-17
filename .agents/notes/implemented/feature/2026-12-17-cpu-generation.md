@@ -22,6 +22,8 @@ Status: implemented
 
 [聊天模板](2026-12-17-chat-template.md)在分词前处理消息。引擎仍只接受 ID，原始续写路径不受模板影响。
 
+[CPU 基准测量](2026-12-17-cpu-benchmark.md)单独记录主干前向与输出投影时间，线程设置保留每行内部的累加顺序。
+
 ## Alternatives considered
 
 - 每步直接返回 logits 可以简化调用，但预填充中间位置也会扫描整个输出矩阵。

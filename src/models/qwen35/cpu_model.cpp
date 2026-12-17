@@ -1,17 +1,21 @@
 #include <lumen/cpu_model.hpp>
 
+#include "backends/cpu/profile.hpp"
 #include "decoder.hpp"
 #include "io/metadata.hpp"
 #include "io/weight_reader.hpp"
 #include "model.hpp"
 
 #include <algorithm>
-#include <numeric>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <stdexcept>
 
 namespace lumen {
 
 struct CpuModel::Impl {
+    int threads;
     WeightReader weights;
     qwen35::ModelConfig config;
     std::vector<qwen35::DecoderLayer> layers;
@@ -27,8 +31,8 @@ struct CpuModel::Impl {
         weights.read("token_embd.weight", std::uint64_t{id} * config.hidden, row);
     }
 
-    explicit Impl(const std::filesystem::path& path)
-        : weights{path}, config{qwen35::read_config(weights.document())} {
+    Impl(const std::filesystem::path& path, int workers)
+        : threads{workers}, weights{path}, config{qwen35::read_config(weights.document())} {
         qwen35::validate_weights(weights.document(), config);
         constexpr auto eos_key = "tokenizer.ggml.eos_token_id";
         if (weights.document().find_metadata(eos_key)) {
@@ -47,7 +51,20 @@ struct CpuModel::Impl {
     }
 };
 
-CpuModel::CpuModel(const std::filesystem::path& path) : impl_{std::make_shared<Impl>(path)} {}
+auto CpuModel::max_threads() noexcept -> int {
+#ifdef _OPENMP
+    return std::min(omp_get_num_procs(), omp_get_thread_limit());
+#else
+    return 1;
+#endif
+}
+
+CpuModel::CpuModel(const std::filesystem::path& path, int threads) {
+    if (threads < 1 || threads > max_threads()) {
+        throw std::invalid_argument("CPU threads: expected 1.." + std::to_string(max_threads()));
+    }
+    impl_ = std::make_shared<Impl>(path, threads);
+}
 CpuModel::~CpuModel() = default;
 CpuModel::CpuModel(CpuModel&&) noexcept = default;
 auto CpuModel::operator=(CpuModel&&) noexcept -> CpuModel& = default;
@@ -96,10 +113,7 @@ auto CpuModel::Impl::project(cpu::Input hidden) -> cpu::Vector {
         const auto count = std::min(rows_per_block, vocab - first);
         auto rows = std::span{block}.first(count * width);
         weights.read(name, first * width, rows);
-        for (auto& logit : std::span{logits}.subspan(first, count)) {
-            logit = std::inner_product(hidden.begin(), hidden.end(), rows.begin(), 0.0F);
-            rows = rows.subspan(width);
-        }
+        cpu::matvec_into(rows, hidden, std::span{logits}.subspan(first, count), threads);
     }
     return logits;
 }
@@ -153,18 +167,20 @@ void CpuSequence::reset() noexcept {
     impl_->position = 0;
 }
 
-void CpuSequence::step(TokenId id) {
+void CpuSequence::step(TokenId id, CpuProfile* profile) {
     auto& model = *impl_->model;
     if (position() >= model.config.max_context) {
         throw std::length_error("sequence context exhausted");
     }
+    cpu::StageTimer timer{profile};
     cpu::Vector embedding(model.config.hidden);
     model.read_embedding(id, embedding);
+    timer.lap(&CpuProfile::embedding);
     cpu::Input input = embedding;
     try {
         for (std::size_t i = 0; i < layer_count(); ++i) {
             auto& state = impl_->states[i];
-            model.layers[i].forward(model.config, input, state);
+            model.layers[i].forward(model.config, input, state, model.threads, profile);
             input = state.hidden;
         }
     } catch (...) {

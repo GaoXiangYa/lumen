@@ -18,6 +18,30 @@ void expect_same_layer(LayerTrace a, LayerTrace b) {
     EXPECT_TRUE(std::ranges::equal(a.values, b.values));
 }
 
+TEST(CpuSequence, ProfilingAndParallelRowsPreserveLogitsAndLayerStates) {
+    const SampleFile sample{Sample::decoder};
+    EXPECT_THROW((void)CpuModel(sample.path(), 0), std::invalid_argument);
+    if (CpuModel::max_threads() == 1) {
+        EXPECT_THROW((void)CpuModel(sample.path(), 2), std::invalid_argument);
+    }
+    auto reference = CpuModel{sample.path()}.start_sequence();
+    auto measured = CpuModel{sample.path(), std::min(2, CpuModel::max_threads())}.start_sequence();
+    CpuProfile profile;
+    for (const auto id : {0U, 2U, 1U}) {
+        reference.step(id);
+        measured.step(id, &profile);
+        EXPECT_EQ(reference.logits(), measured.logits());
+        for (std::size_t i = 0; i < measured.layer_count(); ++i) {
+            expect_same_layer(reference.layer(i), measured.layer(i));
+        }
+    }
+    EXPECT_GT(profile.embedding.count(), 0);
+    EXPECT_GT(profile.attention_projections.count(), 0);
+    EXPECT_GT(profile.delta_net.count(), 0);
+    EXPECT_GT(profile.full_attention.count(), 0);
+    EXPECT_GT(profile.ffn.count(), 0);
+}
+
 TEST(CpuSequence, ReusesWeightsButSeparatesRequestState) {
     const SampleFile sample{Sample::decoder};
     CpuModel model{sample.path()};

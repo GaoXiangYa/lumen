@@ -4,6 +4,7 @@
 #include "full_attention.hpp"
 #include "io/weight_reader.hpp"
 
+#include <lumen/cpu_model.hpp>
 #include <variant>
 
 namespace lumen::qwen35 {
@@ -17,7 +18,8 @@ struct LayerState {
 class DecoderLayer {
   public:
     DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind);
-    void forward(const ModelConfig& config, cpu::Input input, LayerState& state) const;
+    void forward(const ModelConfig& config, cpu::Input input, LayerState& state, int threads = 1,
+                 CpuProfile* profile = nullptr) const;
 
   private:
     struct Linear {

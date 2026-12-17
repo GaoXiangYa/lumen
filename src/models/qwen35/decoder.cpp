@@ -1,4 +1,5 @@
 #include "decoder.hpp"
+#include "backends/cpu/profile.hpp"
 
 #include <initializer_list>
 #include <string>
@@ -51,39 +52,47 @@ DecoderLayer::DecoderLayer(WeightReader& reader, std::size_t index, LayerKind ki
     down_ = load("ffn_down.weight");
 }
 
-void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state) const {
+void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state, int threads,
+                           CpuProfile* profile) const {
+    cpu::StageTimer timer{profile};
     cpu::Vector normalized(input.begin(), input.end());
     cpu::rms_norm(normalized, attn_norm_, c.rms_epsilon);
     cpu::Vector attention;
     if (const auto* linear = std::get_if<Linear>(&attention_)) {
-        const auto qkv_gate = cpu::matvec(linear->qkv_gate, normalized);
-        const auto beta_alpha = cpu::matvec(linear->beta_alpha, normalized);
+        const auto qkv_gate = cpu::matvec(linear->qkv_gate, normalized, threads);
+        const auto beta_alpha = cpu::matvec(linear->beta_alpha, normalized, threads);
         const cpu::Input qkvz{qkv_gate}, ba{beta_alpha};
+        timer.lap(&CpuProfile::attention_projections);
         attention = delta_net(c,
                               {qkvz.first(c.conv_channels()), qkvz.last(c.value_width()),
                                ba.first(c.value_heads), ba.last(c.value_heads)},
                               {linear->kernel, linear->dt_bias, linear->decay_rate, linear->norm},
                               state.delta);
+        timer.lap(&CpuProfile::delta_net);
     } else {
         const auto& full = std::get<Full>(attention_);
-        const auto projected = cpu::matvec(full.qkv, normalized);
+        const auto projected = cpu::matvec(full.qkv, normalized, threads);
         const cpu::Input qkv{projected};
         const auto qg_width = 2 * c.query_heads * c.head_dim;
         const auto kv_width = c.kv_heads * c.head_dim;
+        timer.lap(&CpuProfile::attention_projections);
         attention = full_attention(
             c, {qkv.first(qg_width), qkv.subspan(qg_width, kv_width), qkv.last(kv_width)},
             full.q_norm, full.k_norm, state.kv);
+        timer.lap(&CpuProfile::full_attention);
     }
 
     // Keep the residual stream unnormalized across each sublayer.
-    auto residual = cpu::matvec(output_, attention);
+    auto residual = cpu::matvec(output_, attention, threads);
     cpu::add(residual, input);
+    timer.lap(&CpuProfile::attention_projections);
     normalized = residual;
     cpu::rms_norm(normalized, post_norm_, c.rms_epsilon);
-    auto gate = cpu::matvec(gate_, normalized);
-    cpu::swiglu(gate, cpu::matvec(up_, normalized));
-    state.hidden = cpu::matvec(down_, gate);
+    auto gate = cpu::matvec(gate_, normalized, threads);
+    cpu::swiglu(gate, cpu::matvec(up_, normalized, threads));
+    state.hidden = cpu::matvec(down_, gate, threads);
     cpu::add(state.hidden, residual);
+    timer.lap(&CpuProfile::ffn);
 }
 
 } // namespace lumen::qwen35
