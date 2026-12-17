@@ -59,13 +59,15 @@ auto table(WeightReader& reader, const Config& c, const char* name, const Stream
 
 struct Model final : Backend {
     Config config;
+    std::size_t chunk;
     std::optional<TokenId> eos;
     Array embedding, output_norm;
     std::optional<Array> output;
     std::vector<Weights> layers;
 
-    Model(WeightReader& reader, const Stream& stream)
+    Model(WeightReader& reader, const Stream& stream, std::size_t chunk_size)
         : config{qwen35::read_config(reader.document())},
+          chunk{std::min<std::size_t>(config.max_context, chunk_size)},
           eos{qwen35::validate_model(reader.document(), config)},
           embedding{table(reader, config, "token_embd.weight", stream)},
           output_norm{to_device(reader.load("output_norm.weight"), {config.hidden}, stream)} {
@@ -86,7 +88,7 @@ struct State {
     Array hidden;
     std::optional<Array> history, memory, keys, values;
 
-    State(const Config& c, qwen35::LayerKind kind) : hidden{{c.hidden}} {
+    State(const Config& c, qwen35::LayerKind kind, std::size_t chunk) : hidden{{chunk, c.hidden}} {
         if (kind == qwen35::LayerKind::delta_net) {
             memory.emplace(Shape{c.value_heads, c.state_dim, c.state_dim});
             if (c.conv_kernel > 1)
@@ -100,15 +102,18 @@ struct State {
 class Sequence final : public BackendSequence {
   public:
     explicit Sequence(const Model& model)
-        : model_{model}, c_{model.config}, norm_{{c_.hidden}}, residual_{{c_.hidden}},
-          gate_{{c_.intermediate}}, up_{{c_.intermediate}},
-          packed_{{std::max<std::size_t>(c_.conv_channels() + c_.value_width(),
-                                         2 * (c_.query_heads + c_.kv_heads) * c_.head_dim)}},
-          attention_{{std::max<std::size_t>(c_.value_width(), c_.query_heads * c_.head_dim)}},
-          beta_alpha_{{2 * c_.value_heads}}, logits_{{static_cast<std::size_t>(c_.vocab)}} {
+        : model_{model}, c_{model.config}, chunk_{model.chunk}, norm_{{chunk_, c_.hidden}},
+          embeddings_{{chunk_, c_.hidden}}, residual_{{chunk_, c_.hidden}},
+          gate_{{chunk_, c_.intermediate}}, up_{{chunk_, c_.intermediate}},
+          packed_{
+              {chunk_ * std::max<std::size_t>(c_.conv_channels() + c_.value_width(),
+                                              2 * (c_.query_heads + c_.kv_heads) * c_.head_dim)}},
+          attention_{
+              {chunk_ * std::max<std::size_t>(c_.value_width(), c_.query_heads * c_.head_dim)}},
+          beta_alpha_{{chunk_, 2 * c_.value_heads}}, logits_{{static_cast<std::size_t>(c_.vocab)}} {
         states_.reserve(c_.layers.size());
         for (auto kind : c_.layers)
-            states_.emplace_back(c_, kind);
+            states_.emplace_back(c_, kind, chunk_);
         reset();
     }
 
@@ -124,27 +129,40 @@ class Sequence final : public BackendSequence {
         // KV only reads [0, position]. Each new position is overwritten first.
         stream_.synchronize();
     }
-    void step(TokenId id) override {
-        if (id >= c_.vocab)
-            throw std::out_of_range("CUDA token outside vocabulary");
-        if (position_ >= c_.max_context)
+    void step(TokenId id) override { prefill(std::span{&id, 1}); }
+
+    void prefill(std::span<const TokenId> prompt) override {
+        if (prompt.size() > c_.max_context - position_)
             throw std::length_error("CUDA context exhausted");
-        reserve_kv();
-        auto x = model_.embedding.view().slice(id);
-        for (std::size_t i = 0; i < states_.size(); ++i) {
-            forward(model_.layers[i], states_[i], x);
-            x = states_[i].hidden.view();
+        for (auto id : prompt)
+            if (id >= c_.vocab)
+                throw std::out_of_range("CUDA token outside vocabulary");
+        while (!prompt.empty()) {
+            const auto n = std::min(prompt.size(), chunk_);
+            reserve_kv(position_ + n);
+            auto x = model_.embedding.view().slice(prompt.front()).reshape({1, c_.hidden});
+            if (n > 1) {
+                auto rows = embeddings_.view().strided_slice(0, 0, n);
+                for (std::size_t t = 0; t < n; ++t)
+                    cuda::copy(rows.slice(t), model_.embedding.view().slice(prompt[t]), stream_);
+                x = rows;
+            }
+            for (std::size_t i = 0; i < states_.size(); ++i)
+                x = forward(model_.layers[i], states_[i], x);
+            stream_.synchronize();
+            position_ += n;
+            last_row_ = n - 1;
+            prompt = prompt.subspan(n);
         }
-        stream_.synchronize();
-        ++position_;
     }
+
     auto logits() const -> cpu::Vector override {
         if (!position_)
             throw std::logic_error("CUDA logits require a completed step");
-        cuda::rms_norm(states_.back().hidden.view(), model_.output_norm.view(), norm_.view(),
-                       c_.rms_epsilon, stream_);
+        cuda::rms_norm(states_.back().hidden.view().slice(last_row_), model_.output_norm.view(),
+                       norm_.view().slice(0), c_.rms_epsilon, stream_);
         const auto& head = model_.output ? *model_.output : model_.embedding;
-        cuda::matvec(head.view(), norm_.view(), logits_.view(), stream_);
+        cuda::matvec(head.view(), norm_.view().slice(0), logits_.view(), stream_);
         return cuda::download(logits_.view(), stream_);
     }
     auto trace() const -> std::vector<cpu::Vector> {
@@ -152,20 +170,21 @@ class Sequence final : public BackendSequence {
             throw std::logic_error("CUDA trace requires a completed step");
         std::vector<cpu::Vector> result;
         for (const auto& s : states_)
-            result.push_back(cuda::download(s.hidden.view(), stream_));
+            result.push_back(cuda::download(s.hidden.view().slice(last_row_), stream_));
         return result;
     }
 
   private:
-    void reserve_kv() {
-        if (position_ < capacity_)
+    void reserve_kv(std::size_t required) {
+        if (required <= capacity_)
             return;
-        const auto next = std::min<std::size_t>(c_.max_context, capacity_ ? 2 * capacity_ : 8);
+        const auto next = std::min<std::size_t>(
+            c_.max_context, std::max(required, capacity_ ? 2 * capacity_ : std::size_t{8}));
         const auto grow = [&](std::optional<Array>& cache) {
             Array replacement{{next, c_.kv_heads, c_.head_dim}};
             if (position_) {
-                cuda::copy(replacement.view().strided_slice(0, 0, position_), cache->view(),
-                           stream_);
+                cuda::copy(replacement.view().strided_slice(0, 0, position_),
+                           cache->view().strided_slice(0, 0, position_), stream_);
                 stream_.synchronize();
             }
             cache.emplace(std::move(replacement));
@@ -180,49 +199,72 @@ class Sequence final : public BackendSequence {
         capacity_ = next;
     }
 
-    void forward(const Weights& w, State& state, cuda::Input x) {
-        const auto norm = norm_.view(), hidden = state.hidden.view(), residual = residual_.view();
+    void project(cuda::Input weights, cuda::Input x, cuda::Output result) {
+        if (x.shape()[0] == 1)
+            cuda::matvec(weights, x.slice(0), result.slice(0), stream_);
+        else
+            cuda::matmul(weights, x, result, stream_);
+    }
+
+    auto forward(const Weights& w, State& state, cuda::Input x) -> cuda::Input {
+        const auto n = x.shape()[0];
+        const auto rows = [n](Array& a) { return a.view().strided_slice(0, 0, n); };
+        // Linear and full attention have different widths. Pack their scratch
+        // rows tightly so that the same allocation can serve either branch.
+        const auto scratch = [n](Array& a, std::size_t width) {
+            return a.view().strided_slice(0, 0, n * width).reshape({n, width});
+        };
+        const auto norm = rows(norm_), hidden = rows(state.hidden), residual = rows(residual_);
         cuda::rms_norm(x, w.attn_norm.view(), norm, c_.rms_epsilon, stream_);
-        auto packed = packed_.view();
-        auto attn = attention_.view().strided_slice(0, 0, w.output.shape()[1]);
+        const auto attn = scratch(attention_, w.output.shape()[1]);
+
+        // Projections process the entire block. Recurrent and causal updates
+        // still consume positions in order on the same stream.
         if (const auto* linear = std::get_if<Weights::Linear>(&w.attention)) {
-            packed = packed.strided_slice(0, 0, linear->qkv_gate.shape()[0]);
-            cuda::matvec(linear->qkv_gate.view(), norm, packed, stream_);
-            cuda::matvec(linear->beta_alpha.view(), norm, beta_alpha_.view(), stream_);
+            const auto packed = scratch(packed_, linear->qkv_gate.shape()[0]);
+            const auto ba = rows(beta_alpha_);
+            project(linear->qkv_gate.view(), norm, packed);
+            project(linear->beta_alpha.view(), norm, ba);
             cuda::DeltaState delta{std::nullopt, state.memory->view()};
             if (state.history)
                 delta.history = state.history->view();
-            cuda::delta_net(packed, beta_alpha_.view(),
-                            {linear->kernel.view(), linear->dt_bias.view(),
-                             linear->decay_rate.view(), linear->norm.view()},
-                            delta, attn, c_.key_heads, c_.rms_epsilon, stream_);
+            const cuda::DeltaWeights weights{linear->kernel.view(), linear->dt_bias.view(),
+                                             linear->decay_rate.view(), linear->norm.view()};
+            for (std::size_t t = 0; t < n; ++t)
+                cuda::delta_net(packed.slice(t), ba.slice(t), weights, delta, attn.slice(t),
+                                c_.key_heads, c_.rms_epsilon, stream_);
         } else {
             const auto& full = std::get<Weights::Full>(w.attention);
-            packed = packed.strided_slice(0, 0, full.qkv.shape()[0]);
-            cuda::matvec(full.qkv.view(), norm, packed, stream_);
-            cuda::full_attention(packed, full.q_norm.view(), full.k_norm.view(),
-                                 {state.keys->view(), state.values->view(), scores_->view()}, attn,
-                                 position_, c_.rotary_dim, c_.rope_base, c_.rms_epsilon, stream_);
+            const auto packed = scratch(packed_, full.qkv.shape()[0]);
+            project(full.qkv.view(), norm, packed);
+            const cuda::FullState kv{state.keys->view(), state.values->view(), scores_->view()};
+            for (std::size_t t = 0; t < n; ++t)
+                cuda::full_attention(packed.slice(t), full.q_norm.view(), full.k_norm.view(), kv,
+                                     attn.slice(t), position_ + t, c_.rotary_dim, c_.rope_base,
+                                     c_.rms_epsilon, stream_);
         }
-        cuda::matvec(w.output.view(), attn, residual, stream_);
+        project(w.output.view(), attn, residual);
         cuda::binary(cuda::Binary::add, residual, x, residual, stream_);
         cuda::rms_norm(residual, w.post_norm.view(), norm, c_.rms_epsilon, stream_);
-        cuda::matvec(w.gate.view(), norm, gate_.view(), stream_);
-        cuda::matvec(w.up.view(), norm, up_.view(), stream_);
-        cuda::binary(cuda::Binary::swiglu, gate_.view(), up_.view(), gate_.view(), stream_);
-        cuda::matvec(w.down.view(), gate_.view(), hidden, stream_);
+        const auto gate = rows(gate_), up = rows(up_);
+        project(w.gate.view(), norm, gate);
+        project(w.up.view(), norm, up);
+        cuda::binary(cuda::Binary::swiglu, gate, up, gate, stream_);
+        project(w.down.view(), gate, hidden);
         cuda::binary(cuda::Binary::add, hidden, residual, hidden, stream_);
+        return hidden;
     }
 
     const Model& model_;
     const Config& c_;
+    std::size_t chunk_;
     Stream stream_;
     std::vector<State> states_;
     mutable Array norm_;
-    Array residual_, gate_, up_, packed_, attention_, beta_alpha_;
+    Array embeddings_, residual_, gate_, up_, packed_, attention_, beta_alpha_;
     mutable Array logits_;
     std::optional<Array> scores_;
-    std::size_t position_{}, capacity_{};
+    std::size_t position_{}, capacity_{}, last_row_{};
 };
 
 auto Model::create_sequence() -> std::unique_ptr<BackendSequence> {
@@ -230,10 +272,13 @@ auto Model::create_sequence() -> std::unique_ptr<BackendSequence> {
 }
 } // namespace
 
-auto make_cuda_backend(const std::filesystem::path& path) -> std::unique_ptr<Backend> {
+auto make_cuda_backend(const std::filesystem::path& path,
+                       std::size_t prefill_chunk) -> std::unique_ptr<Backend> {
+    if (!prefill_chunk || prefill_chunk > 65535 * 16)
+        throw std::invalid_argument("invalid CUDA prefill chunk size");
     WeightReader reader{path};
     cuda::Stream stream;
-    return std::make_unique<Model>(reader, stream);
+    return std::make_unique<Model>(reader, stream, prefill_chunk);
 }
 
 auto cuda_hidden_layers(const BackendSequence& sequence) -> std::vector<std::vector<float>> {

@@ -221,5 +221,46 @@ TEST_F(CudaTest, WholeModelKeepsIndependentSequencesAcrossGrowthAndReset) {
         EXPECT_EQ(a->logits(), saved);
     }
 }
+
+TEST_F(CudaTest, ChunkedPromptMatchesStepsIncludingGrowthAndTail) {
+    SampleFile file{Sample::deep_decoder};
+    const std::vector<TokenId> ids{2, 0, 1, 0, 1, 2, 1, 1, 0, 2, 0, 1, 2};
+    CpuModel cpu{file.path()};
+    auto ref = cpu.start_sequence();
+    ref.prefill(ids);
+    const auto expected = ref.logits();
+    ref.step(0);
+    for (const auto chunk : {1U, 3U, 8U, 32U}) {
+        SCOPED_TRACE(chunk);
+        auto model = make_cuda_backend(file.path(), chunk);
+        auto seq = model->create_sequence();
+        seq->prefill(ids);
+        EXPECT_EQ(seq->position(), ids.size());
+        near(seq->logits(), expected, 1e-4F);
+        seq->step(0);
+        near(seq->logits(), ref.logits(), 1e-4F);
+        EXPECT_THROW(seq->prefill(ids), std::length_error);
+        seq->reset();
+        seq->prefill(std::span{ids}.first(5));
+        seq->prefill(std::span{ids}.subspan(5));
+        near(seq->logits(), expected, 1e-4F);
+    }
+    EXPECT_THROW((void)make_cuda_backend(file.path(), 0), std::invalid_argument);
+}
+
+TEST_F(CudaTest, CancelledSessionReplaysBeforeResuming) {
+    SampleFile file{Sample::deep_decoder};
+    Engine engine{make_cuda_backend(file.path(), 3)};
+    auto session = engine.start_session();
+    std::array<TokenId, 4> ids{0, 1, 2, 0};
+    GenerationOptions options;
+    options.max_new_tokens = 2;
+    int polls = 0;
+    options.should_stop = [&] { return ++polls == 4; };
+    EXPECT_EQ(session.generate(ids, options).stop_reason, StopReason::cancelled);
+    EXPECT_EQ(session.position(), 0U);
+    options.should_stop = {};
+    EXPECT_EQ(session.generate(ids, options).tokens, engine.generate(ids, options).tokens);
+}
 } // namespace
 } // namespace lumen::test
