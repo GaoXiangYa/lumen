@@ -93,13 +93,18 @@ auto run_scheduled(std::unique_ptr<Backend> model, const Options& options, std::
         const bool short_request = options.mixed && i % 2;
         input.prompt.resize(short_request ? std::max<std::size_t>(1, options.prompt / 4)
                                           : options.prompt);
-        for (std::size_t j = 0; j < input.prompt.size(); ++j)
-            input.prompt[j] = static_cast<TokenId>((i + j) % engine.backend_info().vocab_size);
+        if (options.shared_prefix > input.prompt.size())
+            throw std::invalid_argument("shared prefix exceeds shortest prompt");
+        for (std::size_t j = 0; j < input.prompt.size(); ++j) {
+            const auto offset = j < options.shared_prefix ? 0 : i;
+            input.prompt[j] = static_cast<TokenId>((offset + j) % engine.backend_info().vocab_size);
+        }
         input.options.max_new_tokens = options.generate;
     }
     for (std::size_t i = 0; i < options.warmup; ++i)
         (void)measure(engine, inputs, nullptr);
 
+    const auto before = engine.cache_stats();
     Report report{};
     report.layers = layers;
     report.load_ms = load_ms;
@@ -114,6 +119,9 @@ auto run_scheduled(std::unique_ptr<Backend> model, const Options& options, std::
             throw std::runtime_error("non-reproducible scheduled generation");
         }
     }
+    report.cache = engine.cache_stats();
+    report.measured_hits = report.cache.hits - before.hits;
+    report.measured_reuse = report.cache.reused_tokens - before.reused_tokens;
     report.metrics = summarize(options, samples);
     return report;
 }

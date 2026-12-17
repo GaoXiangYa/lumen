@@ -30,6 +30,10 @@ constexpr std::string_view help =
     "      --batch-size N     Maximum active sequences (default 4)\n"
     "      --max-batched-tokens N  Forwarded positions per round (default 128)\n"
     "      --prefill-chunk N  Per-request prefill budget (default 32)\n"
+    "      --page-tokens N    Positions per KV page (default 16)\n"
+    "      --cache-mib N      Limit KV and state slot storage, in MiB\n"
+    "      --prefix-cache N   Keep at most N prefix checkpoints (default 0)\n"
+    "      --shared-prefix N  Give requests N identical leading IDs\n"
     "      --mixed            Alternate full and quarter-length prompts\n"
     "      --no-batch-decode  Run scheduled decodes individually\n"
     "      --trace-schedule   Print first measured schedule to stderr\n"
@@ -87,6 +91,21 @@ auto parse(int argc, char** argv) -> Arguments {
             args.model = value;
         } else if (flag == "--num-requests") {
             options.requests = number(flag, value);
+        } else if (flag == "--page-tokens") {
+            scheduling = true;
+            options.cache.page_tokens = number(flag, value);
+        } else if (flag == "--cache-mib") {
+            scheduling = true;
+            const std::size_t mib = number(flag, value);
+            if (mib > std::numeric_limits<std::size_t>::max() / (1024 * 1024))
+                throw std::invalid_argument("cache budget overflow");
+            options.cache.max_bytes = mib * 1024 * 1024;
+        } else if (flag == "--prefix-cache") {
+            scheduling = true;
+            options.cache.max_prefixes = number(flag, value, true);
+        } else if (flag == "--shared-prefix") {
+            scheduling = true;
+            options.shared_prefix = number(flag, value, true);
         } else if (flag == "--batch-size") {
             scheduling = true;
             options.scheduler.max_sequences = number(flag, value);
@@ -168,7 +187,13 @@ void table(const Arguments& args, const Report& report, std::optional<double> pe
         std::cout << "\nrequests=" << o.requests << " batch_size=" << o.scheduler.max_sequences
                   << " max_batched_tokens=" << o.scheduler.max_batched_tokens
                   << " prefill_chunk=" << o.scheduler.prefill_chunk << " mixed=" << o.mixed
-                  << " max_decode_batch=" << report.max_decode_batch;
+                  << " max_decode_batch=" << report.max_decode_batch
+                  << "\npage_tokens=" << report.cache.page_tokens
+                  << " page_bytes=" << report.cache.page_bytes
+                  << " slot_bytes=" << report.cache.slot_bytes
+                  << " cache_peak_bytes=" << report.cache.peak_bytes
+                  << " prefix_hits=" << report.measured_hits
+                  << " reused_tokens=" << report.measured_reuse;
     if (!report.output.empty()) {
         std::cout << " first_id=" << report.output.front() << " last_id=" << report.output.back();
     }
@@ -227,7 +252,22 @@ void json(const Arguments& args, const Report& report, std::optional<double> pea
                   << o.scheduler.max_batched_tokens << R"(,"prefill_chunk":)"
                   << o.scheduler.prefill_chunk << R"(,"batch_decode":)" << o.scheduler.batch_decode
                   << R"(,"max_decode_batch":)" << report.max_decode_batch << R"(,"mixed":)"
-                  << o.mixed << R"(,"request_outputs":[)";
+                  << o.mixed << R"(,"shared_prefix":)" << o.shared_prefix << R"(,"max_prefixes":)"
+                  << o.cache.max_prefixes << R"(,"cache_limit_bytes":)";
+        if (o.cache.max_bytes == std::numeric_limits<std::size_t>::max())
+            std::cout << "null";
+        else
+            std::cout << o.cache.max_bytes;
+        const auto& c = report.cache;
+        std::cout << R"(,"cache":{"page_tokens":)" << c.page_tokens << R"(,"page_bytes":)"
+                  << c.page_bytes << R"(,"slot_bytes":)" << c.slot_bytes << R"(,"peak_bytes":)"
+                  << c.peak_bytes << R"(,"reserved_bytes":)" << c.reserved_bytes
+                  << R"(,"used_pages":)" << c.used_pages << R"(,"used_slots":)" << c.used_slots
+                  << R"(,"prefixes":)" << c.prefixes << R"(,"evictions":)" << c.evictions
+                  << R"(,"page_reuses":)" << c.page_reuses << R"(,"slot_reuses":)" << c.slot_reuses
+                  << R"(,"measured_hits":)" << report.measured_hits
+                  << R"(,"measured_reused_tokens":)" << report.measured_reuse
+                  << R"(},"request_outputs":[)";
         for (std::size_t i = 0; i < report.requests.size(); ++i) {
             if (i)
                 std::cout << ',';
@@ -254,6 +294,7 @@ void trace(const Report& report) {
             std::cerr << "round=" << i + 1 << " id=" << event.id
                       << " phase=" << (event.phase == lumen::Phase::prefill ? "prefill" : "decode")
                       << " processed=" << event.processed << " position=" << event.position
+                      << " reused=" << event.reused_tokens
                       << " decode_batch=" << event.decode_batch_size;
             if (event.token)
                 std::cerr << " token=" << *event.token;

@@ -19,6 +19,8 @@ struct Options {
     bool use_cuda = false;
     std::size_t requests{}; // Zero selects the original single-sequence microbenchmark.
     SchedulerOptions scheduler{};
+    CacheOptions cache{};
+    std::size_t shared_prefix{};
     bool mixed = false;
     bool trace = false;
 };
@@ -44,6 +46,8 @@ struct Report {
     std::vector<std::vector<TokenId>> requests{};
     std::vector<std::vector<RequestOutput>> trace{};
     std::size_t max_decode_batch{};
+    CacheStats cache{};
+    std::size_t measured_hits{}, measured_reuse{};
 };
 
 [[nodiscard]] auto summarize(const Options& options,
