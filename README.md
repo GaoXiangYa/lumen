@@ -250,6 +250,8 @@ model=Qwen3.5-0.8B-BF16.gguf
 
 ### CPU 输出投影
 
+[0.8B 实测对照](bench/cpu-projection.md)列出 BF16 与 FP16 的单线程和 8 线程结果，分别比较首次投影、连续生成、首 token 延迟及内存开销。
+
 [输出投影](src/backends/cpu/output_projection.cpp) 在支持 AVX2 和 F16C 的 x86-64 CPU 上使用半精度缓存（GCC 或 Clang 构建）。首次投影时，每 32 个词表行组成一块，块内按隐藏维排列。每个 SIMD 通道独立计算一个 logit，按原顺序执行 FP32 乘法与累加。一次投影只需一次并行调度。缓存由模型持有，序列重置和后续对话均可复用。只执行预填充或查看嵌入时无需创建缓存。
 
 - 对 0.8B 的 `248320 × 1024` 输出表，BF16 和 F16 缓存各需 485 MiB。F32 输出表、缺少指令支持的机器以及配置 `-DLUMEN_PACKED_PROJECTION=OFF` 的构建沿用每次按 128 行分块读取的低内存路径。
