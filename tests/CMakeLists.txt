@@ -129,7 +129,7 @@ set(LUMEN_TEST_MODEL "" CACHE FILEPATH "Optional Qwen3.5-0.8B BF16 or F16 GGUF f
 if(LUMEN_TEST_MODEL)
     add_executable(lumen_reference_tests reference_test.cpp)
     target_include_directories(lumen_reference_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
-    target_link_libraries(lumen_reference_tests PRIVATE lumen_core ggufpp::ggufpp GTest::gtest_main)
+    target_link_libraries(lumen_reference_tests PRIVATE lumen_core lumen_evaluation ggufpp::ggufpp GTest::gtest_main)
     target_compile_definitions(lumen_reference_tests PRIVATE LUMEN_TEST_MODEL="${LUMEN_TEST_MODEL}")
     gtest_discover_tests(lumen_reference_tests PROPERTIES LABELS reference)
 endif()

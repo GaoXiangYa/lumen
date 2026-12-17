@@ -1,4 +1,5 @@
 #include "cpu.hpp"
+#include "qwen35.hpp"
 #include "sample_file.hpp"
 
 #include <array>
@@ -8,6 +9,22 @@
 namespace lumen::test {
 namespace {
 using namespace eval;
+
+TEST(Evaluation, PinsIndependentQwenBaselinesToExactWeights) {
+    const auto bf =
+        qwen35_reference("0725dd436546a8e3cefd6b1841e13262c5ee32c98ec30747e98e508fca6a5565");
+    const auto fp =
+        qwen35_reference("5eed180da446ad3abab6defd4b9775c7fb33cf87530fa742a82e6c8b789421e0");
+    ASSERT_EQ(bf.frames.size(), 5U);
+    ASSERT_EQ(fp.frames.size(), bf.frames.size());
+    EXPECT_EQ(bf.plan.prompt, fp.plan.prompt);
+    for (std::size_t i = 0; i < bf.frames.size(); ++i) {
+        EXPECT_EQ(bf.frames[i].ids, fp.frames[i].ids);
+        EXPECT_EQ(bf.frames[i].scores.size(), 7U);
+        EXPECT_NE(bf.frames[i].scores, fp.frames[i].scores);
+    }
+    EXPECT_THROW((void)qwen35_reference(std::string(64, '0')), std::invalid_argument);
+}
 
 TEST(Evaluation, ComparesWithCombinedToleranceAndReportsNearZero) {
     const std::array expected{0.F, 10.F, -4.F};

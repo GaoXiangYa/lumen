@@ -1,6 +1,7 @@
 #include "arguments.hpp"
 #include "cpu.hpp"
 #include "json.hpp"
+#include "qwen35.hpp"
 #include "sha256.hpp"
 #ifdef LUMEN_LLAMA_REVISION
 #include "llama_reference.hpp"
@@ -19,6 +20,7 @@ constexpr std::string_view usage =
     "Usage: lumen-eval record MODEL.gguf --ids ID,ID,... [--context N] [--max-new-tokens N]\n"
     "                         [--top-k K] [--layers] [--threads N] > reference.json\n"
     "       lumen-eval check MODEL.gguf reference.json [--atol A] [--rtol R] [--threads N]\n"
+    "       lumen-eval check MODEL.gguf --qwen35 [--atol 0.05] [--threads N]\n"
 #ifdef LUMEN_LLAMA_REVISION
     "  record --llama uses llama.cpp CPU logits (default context 512, no --layers).\n"
 #endif
@@ -51,7 +53,8 @@ auto run(std::span<char*> args) -> int {
     }
     Plan plan{{}, 0, 5, 1};
     std::optional<std::size_t> context;
-    Tolerance tolerance;
+    const bool builtin = !recording && std::string_view{args[3]} == "--qwen35";
+    Tolerance tolerance{builtin ? 0.05 : 0., 0.};
     bool layers = false;
 #ifdef LUMEN_LLAMA_REVISION
     bool use_llama = false;
@@ -119,12 +122,17 @@ auto run(std::span<char*> args) -> int {
         write_reference(std::cout, ref);
         return 0;
     }
-    std::ifstream file{args[3]};
-    if (!file) {
-        throw std::runtime_error("cannot open reference");
-    }
-    const auto ref = read_reference(file);
     const auto digest = sha256(model);
+    Reference ref;
+    if (builtin) {
+        ref = qwen35_reference(digest);
+    } else {
+        std::ifstream file{args[3]};
+        if (!file) {
+            throw std::runtime_error("cannot open reference");
+        }
+        ref = read_reference(file);
+    }
     if (ref.sha256 != digest) {
         throw std::runtime_error("model SHA-256 mismatch: expected " + ref.sha256 + ", got " +
                                  digest);

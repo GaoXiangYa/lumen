@@ -1,5 +1,7 @@
 // Reference revisions and reproduction commands are recorded in README.md.
 #include "io/weight_reader.hpp"
+#include "qwen35.hpp"
+#include "sha256.hpp"
 #ifdef LUMEN_CHAT
 #include <lumen/chat_template.hpp>
 #endif
@@ -14,8 +16,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace lumen::test {
 namespace {
@@ -212,83 +214,20 @@ TEST(Qwen35Reference, SessionSuffixMatchesFullVocabularyReplay) {
 }
 
 TEST(Qwen35Reference, FullDecoderOnFixedGreedyHistory) {
-    // llama.cpp CPU with each GGUF, FP32 KV, one token at a time. Keep the
-    // history fixed even on a mismatch so the first divergence is observable.
-    struct Expected {
-        std::array<TokenId, 5> top;
-        std::array<float, 5> scores;
-        float zero, eos;
-    };
-    constexpr std::array<Expected, 5> bf16{{
-        {{3709, 198, 95849, 95761, 1710},
-         {16.168293F, 14.181410F, 14.010608F, 13.946752F, 13.910212F},
-         9.244040F,
-         11.638101F},
-        {{100590, 95761, 198, 95772, 95849},
-         {13.591911F, 13.481937F, 12.879208F, 12.775263F, 12.745752F},
-         4.924089F,
-         9.692946F},
-        {{102612, 108541, 110556, 95849, 97486},
-         {17.071173F, 16.782944F, 15.656113F, 15.385226F, 14.886481F},
-         5.404445F,
-         10.098003F},
-        {{97486, 145755, 99470, 103619, 96065},
-         {18.072271F, 17.670645F, 16.947983F, 16.305853F, 16.243635F},
-         5.767023F,
-         8.837297F},
-        {{99470, 96239, 104415, 145755, 96891},
-         {19.088299F, 17.026276F, 16.321310F, 16.281956F, 16.266165F},
-         6.660130F,
-         11.027437F},
-    }};
-    constexpr std::array<Expected, 5> f16{{
-        {{3709, 198, 95849, 95761, 1710},
-         {16.1660366F, 14.1791649F, 14.0115471F, 13.9501305F, 13.9076996F},
-         9.24584579F,
-         11.6237106F},
-        {{100590, 95761, 198, 95772, 95849},
-         {13.586894F, 13.4840069F, 12.8875017F, 12.7745771F, 12.7491798F},
-         4.92412472F,
-         9.6934824F},
-        {{102612, 108541, 110556, 95849, 97486},
-         {17.0861664F, 16.7952824F, 15.6804562F, 15.3809681F, 14.9045935F},
-         5.39245033F,
-         10.0831079F},
-        {{97486, 145755, 99470, 103619, 96065},
-         {18.0665245F, 17.6862793F, 16.9350567F, 16.3046227F, 16.224762F},
-         5.74891424F,
-         8.82661629F},
-        {{99470, 96239, 104415, 145755, 96891},
-         {19.0751534F, 17.0026512F, 16.3239326F, 16.2668114F, 16.2504044F},
-         6.6393671F,
-         11.0301247F},
-    }};
-    const auto& expected = has_f16_embeddings(WeightReader{LUMEN_TEST_MODEL}) ? f16 : bf16;
-    CpuModel model{LUMEN_TEST_MODEL};
-    ASSERT_EQ(model.eos_id(), 248046U);
-    auto sequence = model.start_sequence();
-    ASSERT_EQ(sequence.layer_count(), 24U);
-    sequence.step(114033);
-    sequence.step(134780);
-    TokenId input = 96948; // Last prompt token of 春天的第一场雨.
-    for (const auto& ref : expected) {
-        sequence.step(input);
-        SCOPED_TRACE(sequence.position());
-        const auto logits = sequence.logits();
-        ASSERT_EQ(logits.size(), 248320U);
-        EXPECT_EQ(greedy_sample(logits), ref.top.front());
-        std::vector<TokenId> ids(logits.size());
-        std::iota(ids.begin(), ids.end(), 0U);
-        std::partial_sort(ids.begin(), ids.begin() + 5, ids.end(),
-                          [&](auto a, auto b) { return logits[a] > logits[b]; });
-        EXPECT_TRUE(std::is_permutation(ref.top.begin(), ref.top.end(), ids.begin()));
-        for (std::size_t i = 0; i < ref.top.size(); ++i) {
-            EXPECT_NEAR(logits[ref.top[i]], ref.scores[i], 0.05F);
-        }
-        EXPECT_NEAR(logits.front(), ref.zero, 0.05F);
-        EXPECT_NEAR(logits[*model.eos_id()], ref.eos, 0.05F);
-        input = ref.top.front();
+    const auto ref = eval::qwen35_reference(eval::sha256(LUMEN_TEST_MODEL));
+    auto model = std::make_unique<CpuModel>(LUMEN_TEST_MODEL);
+    ASSERT_EQ(model->start_sequence().layer_count(), 24U);
+    const auto report = eval::evaluate(std::move(model), ref, {0.05, 0});
+    ASSERT_EQ(report.steps.size(), 5U);
+    for (const auto& step : report.steps) {
+        SCOPED_TRACE(step.position);
+        EXPECT_EQ(step.errors.count, 7U);
+        EXPECT_LE(step.errors.max_absolute, 0.05);
+        EXPECT_TRUE(step.top_k_match);
+        EXPECT_EQ(step.expected_top.front(), step.actual_top.front());
     }
+    EXPECT_TRUE(report.generation_match);
+    EXPECT_FALSE(report.first_difference);
 }
 } // namespace
 } // namespace lumen::test

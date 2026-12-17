@@ -1,4 +1,4 @@
-add_library(lumen_evaluation STATIC evaluation.cpp sha256.cpp)
+add_library(lumen_evaluation STATIC evaluation.cpp qwen35.cpp sha256.cpp)
 target_link_libraries(lumen_evaluation PUBLIC lumen::runtime)
 target_include_directories(lumen_evaluation PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 
