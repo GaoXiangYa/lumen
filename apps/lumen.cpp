@@ -1,4 +1,5 @@
 #include "arguments.hpp"
+#include "device.hpp"
 #ifdef LUMEN_CHAT
 #include <lumen/chat_template.hpp>
 #endif
@@ -42,7 +43,7 @@ constexpr std::string_view usage =
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
     "       lumen project MODEL.gguf --hidden X,X,...\n"
     "       lumen generate MODEL.gguf --ids ID,ID,... [options]\n"
-    "  Generation: [--device cpu] [--max-new-tokens N] [--context N] [--show-top K]\n"
+    "  Generation: [--max-new-tokens N] [--context N] [--show-top K]\n"
     "  Defaults: CPU greedy, 32 new tokens, model context. --show-top prints scores to stderr.\n";
 
 using lumen::cli::parse_number;
@@ -202,7 +203,8 @@ void generate(const char* path, Args args, bool chat = false) {
     std::optional<lumen::Tokenizer> tokenizer;
 #endif
     lumen::cli::SamplingArgs sampling;
-    bool has_input = false, device = false, has_limit = false;
+    lumen::cli::DeviceArgs device;
+    bool has_input = false, has_limit = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view flag = args[i];
         if (flag == "--greedy") {
@@ -236,11 +238,8 @@ void generate(const char* path, Args args, bool chat = false) {
         } else if (chat && flag == "--thinking" && !chat_args.thinking) {
             chat_args.thinking = value;
 #endif
-        } else if (flag == "--device" && !device) {
-            if (value != "cpu") {
-                throw UsageError("only --device cpu is supported");
-            }
-            device = true;
+        } else if (flag == "--device") {
+            device.set(value);
         } else if (flag == "--max-new-tokens" && !has_limit) {
             options.max_new_tokens = parse_number<std::uint32_t>(
                 value, "--max-new-tokens requires a nonnegative integer");
@@ -286,7 +285,7 @@ void generate(const char* path, Args args, bool chat = false) {
         std::cerr << "prompt=";
         print_row<lumen::TokenId>(ids, std::cerr);
     }
-    const auto result = lumen::Engine{path}.generate(ids, options);
+    const auto result = lumen::Engine{device.open(path)}.generate(ids, options);
     if (options.on_logits) {
         using enum lumen::StopReason;
         const auto reason = result.stop_reason;
@@ -343,17 +342,18 @@ void run(std::string_view command, const char* path, Args args) {
 auto main(int argc, char** argv) -> int {
     const Args args{argv, static_cast<std::size_t>(argc)};
     if ((args.size() == 2 || args.size() == 3) && args.back() == std::string_view{"--help"}) {
-        std::cout << usage << lumen::cli::sampling_usage;
+        std::cout << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
         return 0;
     }
     if (args.size() < 3) {
-        std::cerr << usage << lumen::cli::sampling_usage;
+        std::cerr << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
         return 2;
     }
     try {
         run(args[1], args[2], args.subspan(3));
     } catch (const UsageError& error) {
-        std::cerr << error.what() << '\n' << usage << lumen::cli::sampling_usage;
+        std::cerr << error.what() << '\n'
+                  << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "lumen: " << args[2] << ": " << error.what() << '\n';

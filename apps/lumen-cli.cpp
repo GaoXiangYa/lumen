@@ -1,4 +1,5 @@
 #include "arguments.hpp"
+#include "device.hpp"
 #include "utf8_stream.hpp"
 #include <lumen/chat_template.hpp>
 #include <lumen/engine.hpp>
@@ -51,6 +52,7 @@ struct Config {
     std::optional<std::string> system, prompt;
     lumen::ChatOptions chat;
     lumen::GenerationOptions generation;
+    lumen::cli::DeviceArgs device;
     bool show_reuse = false;
 };
 
@@ -81,7 +83,8 @@ auto parse(int argc, char** argv) -> Config {
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
-            std::cout << usage << lumen::cli::sampling_usage << commands;
+            std::cout << usage << lumen::cli::device_usage << lumen::cli::sampling_usage
+                      << commands;
             std::exit(0);
         }
         if (flag == "--show-reuse" && !config.show_reuse) {
@@ -113,6 +116,8 @@ auto parse(int argc, char** argv) -> Config {
             config.generation.max_new_tokens = positive(flag, value);
         } else if (flag == "-c" || flag == "--context") {
             config.generation.context = positive(flag, value);
+        } else if (flag == "--device") {
+            config.device.set(value);
         } else if (flag == "--thinking") {
             config.chat.enable_thinking = thinking(value);
         } else {
@@ -172,8 +177,8 @@ class Conversation {
   public:
     explicit Conversation(const Config& config)
         : chat_{lumen::ChatTemplate::from_gguf(config.model)}, tokenizer_{config.model},
-          engine_{config.model}, session_{engine_.start_session()}, options_{config.generation},
-          chat_options_{config.chat}, show_reuse_{config.show_reuse} {
+          engine_{config.device.open(config.model)}, session_{engine_.start_session()},
+          options_{config.generation}, chat_options_{config.chat}, show_reuse_{config.show_reuse} {
         if (options_.context && *options_.context > engine_.max_context()) {
             throw std::invalid_argument("context exceeds model limit of " +
                                         std::to_string(engine_.max_context()));
@@ -311,7 +316,8 @@ auto main(int argc, char** argv) -> int {
     try {
         config = parse(argc, argv);
     } catch (const std::invalid_argument& error) {
-        std::cerr << "lumen-cli: " << error.what() << '\n' << usage << lumen::cli::sampling_usage;
+        std::cerr << "lumen-cli: " << error.what() << '\n'
+                  << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
         return 2;
     }
     try {

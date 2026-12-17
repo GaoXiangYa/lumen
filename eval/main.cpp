@@ -1,5 +1,6 @@
 #include "arguments.hpp"
 #include "cpu.hpp"
+#include "device.hpp"
 #include "json.hpp"
 #include "qwen35.hpp"
 #include "revision.hpp"
@@ -41,7 +42,7 @@ auto parse_ids(std::string_view value) -> std::vector<TokenId> {
 
 auto run(std::span<char*> args) -> int {
     if (args.size() == 2 && std::string_view{args[1]} == "--help") {
-        std::cout << usage;
+        std::cout << usage << lumen::cli::device_usage;
         return 0;
     }
     if (args.size() < 4) {
@@ -60,6 +61,7 @@ auto run(std::span<char*> args) -> int {
 #ifdef LUMEN_LLAMA_REVISION
     bool use_llama = false;
 #endif
+    cli::DeviceArgs device;
     int threads = 1;
     for (std::size_t i = recording ? 3U : 4U; i < args.size(); ++i) {
         const std::string_view flag = args[i];
@@ -77,7 +79,9 @@ auto run(std::span<char*> args) -> int {
             throw UsageError("missing value for " + std::string{flag});
         }
         const std::string_view value = args[i];
-        if (flag == "--threads") {
+        if (flag == "--device") {
+            device.set(value);
+        } else if (flag == "--threads") {
             threads = parse_number<int>(value, "invalid --threads");
         } else if (recording && flag == "--ids") {
             plan.prompt = parse_ids(value);
@@ -101,10 +105,17 @@ auto run(std::span<char*> args) -> int {
         throw UsageError("invalid evaluation parameters");
     }
     const std::filesystem::path model = args[2];
+    LayerReader trace = cpu_layers;
+#ifdef LUMEN_CUDA
+    if (device.is_cuda())
+        trace = cuda_hidden_layers;
+#endif
     const std::string build = "lumen " LUMEN_EVAL_REVISION " " LUMEN_EVAL_BUILD;
     if (recording) {
 #ifdef LUMEN_LLAMA_REVISION
         if (use_llama) {
+            if (device.is_cuda())
+                throw UsageError("--llama requires CPU");
             if (layers) {
                 throw UsageError("--llama does not export hidden layers");
             }
@@ -115,10 +126,11 @@ auto run(std::span<char*> args) -> int {
             return 0;
         }
 #endif
-        CpuModel cpu{model, threads};
-        plan.context = context.value_or(cpu.max_context());
-        auto ref = record(cpu, plan, layers ? LayerReader{cpu_layers} : LayerReader{});
-        ref.source = build + " threads=" + std::to_string(threads);
+        auto backend = device.open(model, threads);
+        plan.context = context.value_or(backend->info().max_context);
+        auto ref = record(*backend, plan, layers ? trace : LayerReader{});
+        ref.source =
+            build + (device.is_cuda() ? " cuda fp32" : " threads=" + std::to_string(threads));
         ref.sha256 = sha256(model);
         write_reference(std::cout, ref);
         return 0;
@@ -138,8 +150,7 @@ auto run(std::span<char*> args) -> int {
         throw std::runtime_error("model SHA-256 mismatch: expected " + ref.sha256 + ", got " +
                                  digest);
     }
-    const auto result =
-        evaluate(std::make_unique<CpuModel>(model, threads), ref, tolerance, cpu_layers);
+    const auto result = evaluate(device.open(model, threads), ref, tolerance, trace);
     write_report(std::cout, result, ref, tolerance, build, threads);
     return result.first_difference ? 1 : 0;
 }
@@ -150,7 +161,7 @@ int main(int argc, char** argv) {
         std::cout.exceptions(std::ios::badbit | std::ios::failbit);
         return run({argv, static_cast<std::size_t>(argc)});
     } catch (const lumen::cli::UsageError& error) {
-        std::cerr << error.what() << '\n' << usage;
+        std::cerr << error.what() << '\n' << usage << lumen::cli::device_usage;
     } catch (const std::exception& error) {
         std::cerr << "lumen-eval: " << error.what() << '\n';
     }
