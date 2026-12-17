@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**M3.1 已完成。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。当前读取 BF16/F32 GGUF 权重，使用 FP32 计算。支持单请求，保留前四层跟踪实验。
+**M3.1 已完成。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
 
 ## 构建与试用
 
@@ -122,7 +122,7 @@ sequence.reset();
 
 ### M3 实验：从提示词到续写
 
-使用完整的 Qwen3.5-0.8B BF16 文件。输入直接按普通续写处理，沿用分词器的特殊标记识别规则，不拼接聊天模板。
+使用完整的 Qwen3.5-0.8B BF16 或 F16 文件。输入直接按普通续写处理，沿用分词器的特殊标记识别规则，不拼接聊天模板。
 
 ```sh
 model=Qwen3.5-0.8B-BF16.gguf
@@ -157,7 +157,7 @@ int main() {
 
 ### M3.1 实验：用模型自带的聊天模板提问
 
-`chat` 读取 GGUF 的 `tokenizer.chat_template`，先渲染消息，再走原有的分词和生成流程。仅使用可信来源的模型和模板。以下命令使用与 M3 相同的 0.8B BF16 文件。
+`chat` 读取 GGUF 的 `tokenizer.chat_template`，先渲染消息，再走原有的分词和生成流程。仅使用可信来源的模型和模板。下面以 0.8B BF16 为例。换成 `Qwen3.5-0.8B-F16.gguf` 即可运行 FP16 权重，无需精度开关。
 
 ```sh
 model=Qwen3.5-0.8B-BF16.gguf
@@ -195,28 +195,39 @@ int main(int argc, char** argv) {
 
 `ChatOptions::add_generation_prompt` 默认开启。需要单独渲染已有历史时可设为 `false`。使用 `ChatTemplate{source}` 直接解析 Jinja 源码时没有 GGUF 词表，调用者负责检查消息中的特殊标记。Minja 支持部分 Jinja 语法。
 
-### M1 至 M3.1 对照测试
+### 0.8B 半精度权重与对照测试
 
-可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 需要完整的 0.8B BF16 权重。测试不会自动下载模型。
+[WeightReader](src/io/weight_reader.cpp) 读取每个张量的类型。GGUF 的 `f16` 表示 IEEE FP16。两种 16 位格式都按最多 16,384 个元素分块转换到 FP32，F32 张量直接读取。嵌入、解码层和输出投影共用这条路径。CPU 运算与 KV 缓存仍使用 FP32，内存预算应按展开后的大小计算。
+
+可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 每次接收一份完整的 0.8B GGUF，按嵌入矩阵的实际编码选择对应的 logits 基准。以下命令假设两份文件都在当前目录。只验证一种格式时，保留循环中的对应名称即可。测试不会下载模型。
 
 ```sh
-cmake -S . -B build-reference -DCMAKE_BUILD_TYPE=Release \
-    -DLUMEN_TEST_MODEL="$PWD/Qwen3.5-0.8B-BF16.gguf"
-cmake --build build-reference --target lumen_reference_tests --parallel
-ctest --test-dir build-reference -L reference --output-on-failure
+for precision in BF16 F16; do
+    dir="build-reference-$precision"
+    cmake -S . -B "$dir" -DCMAKE_BUILD_TYPE=Release \
+        -DLUMEN_TEST_MODEL="$PWD/Qwen3.5-0.8B-$precision.gguf"
+    cmake --build "$dir" --target lumen_reference_tests --parallel
+    ctest --test-dir "$dir" -L reference --output-on-failure
+done
 ```
 
+- 无需真实权重的 [WeightReader 测试](tests/weight_reader_test.cpp) 在同一文件中覆盖 BF16 和 F16 各 65,536 个位模式，包括符号零、非正规数、无穷和 NaN。
 - 分词基准使用 Hugging Face tokenizers 0.22.2 与 [Qwen 官方词表和分词配置](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/2fc06364715b967f1860aea9cf38778875588b17/tokenizer.json)。开发时另做了 1,013 条混合文本对照，ID 全部一致。仓库保留了其中的代表性输入。
 - 聊天基准使用 Jinja2 渲染 GGUF 原始模板，启用 `trim_blocks` 和 `lstrip_blocks`。用上面的官方分词器对完整文本编码，禁用额外特殊标记。核对“你好”的 13 个输入 ID、思考开关、历史思考段清理与换行。
-- 数值基准直接解码原文件中的 BF16 嵌入行和 F32 权重，用双精度累加第 0 行与第 0、1、248045 行的点积，允许 FP32 结果与基准相差 `1e-6`。开发时使用原文件的元数据、张量目录和上述抽样权重区间构造稀疏文件，只核对已取得的数值，未校验全部权重。
-- M2 使用相同版本 GGUF 的前四层全部 53 个张量和四行输入嵌入，独立用 NumPy FP64 按整段输入计算参考值。开发时逐元素比较 4 个位置的 16 份隐藏向量及其缓存，隐藏向量最大绝对误差为 `4.90e-6` 以内，缓存最大绝对误差为 `2.36e-5` 以内。该对照仅覆盖 0.8B 的前四层。
+- 两份文件的嵌入抽样均以独立解码结果为准。第 24,031 号元素在 F16 中为非正规数，单独校验舍入结果。第 0 行与第 0、1、248045 行的点积以双精度累加，允许 FP32 结果与基准相差 `1e-6`。
+- M2 使用相同版本 GGUF 的前四层全部 53 个张量和四行输入嵌入，独立用 NumPy FP64 按整段输入计算参考值。BF16 样本开发时逐元素比较 4 个位置的 16 份隐藏向量及其缓存，隐藏向量最大绝对误差为 `4.90e-6` 以内，缓存最大绝对误差为 `2.36e-5` 以内。F16 的前四层回归沿用这些 BF16 检查点和原有容差。
 - 仓库中的 `FourTokenDecoderTraceAndReset` 回归测试保存每个位置、每层的输出首元素、输出与缓存的范数，并校验重置后所有隐藏向量能逐元素复现。默认单元测试另外覆盖合并和拆分的投影权重、不同 K/V 头数以及请求隔离。
 
-M3 验收使用的 GGUF 的 SHA-256 为 `0725dd436546a8e3cefd6b1841e13262c5ee32c98ec30747e98e508fca6a5565`，共 335 个张量，其中 195 个 BF16、140 个 F32。该文件的 `block_count=25` 包含末尾一个 MTP 模块。Lumen 核对 `nextn_predict_layers=1` 和最后一块的 `nextn.eh_proj.weight`，跳过该模块，只执行 24 层主干。M0 表中 320 个张量的旧版文件没有这个附加模块。
+两份实测文件各有 335 个张量，其中 195 个为对应的半精度格式，140 个为 F32。`block_count=25` 包含末尾一个 MTP 模块。Lumen 核对 `nextn_predict_layers=1` 和最后一块的 `nextn.eh_proj.weight`，跳过该模块，只执行 24 层主干。M0 表中 320 个张量的旧版文件没有这个附加模块。
+
+| Qwen3.5-0.8B 权重 | GGUF 的 SHA-256 | 相对同文件 llama.cpp 的最大 logits 绝对误差 |
+| --- | --- | ---: |
+| BF16 | `0725dd436546a8e3cefd6b1841e13262c5ee32c98ec30747e98e508fca6a5565` | 0.06960 |
+| F16 | `5eed180da446ad3abab6defd4b9775c7fb33cf87530fa742a82e6c8b789421e0` | 0.01123 |
 
 使用 [llama.cpp 781dbc5ac](https://github.com/ggml-org/llama.cpp/commit/781dbc5ac98921dbdb5e5b2ec5b7a50960e937d4) 离线生成参考值。CPU 4 线程，FP32 KV，上下文 512，关闭 Flash Attention，逐个输入 ID。提示词为 `114033,134780,96948`，随后两端都输入参考端贪心选出的 ID。
 
-- 开发时比较了 34 个位置上各 248,320 个 logits。最大绝对误差约为 0.0696，每个位置的 Top-5 集合相同，独立生成的 32 个新 token 逐项一致。这组结论仅适用于上述样本与输入。
+- 对每份文件分别比较了 34 个位置上各 248,320 个 logits。每个位置的贪心 ID 和 Top-5 集合都与对应参考值相同，独立生成的 32 个新 token 也逐项一致。这组结论仅适用于上述样本与输入。
 - `FullDecoderOnFixedGreedyHistory` 保留前 5 次生成决策的对照数据。每步校验贪心 ID、Top-5 集合，以及这 5 个 ID、ID 0 和 EOS 的原始分数，抽样分数的绝对容差为 0.05。
 
 ## 第一个可用版本
@@ -323,12 +334,12 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
 | M0 · 查看模型（已完成） | CMake、CPU 构建、CTest、ggufpp 接入、`inspect` | 复现样本目录与状态预算。错误架构、缺失权重、错误维度有明确诊断 |
-| M1 · 文本与权重（已完成） | `tokenize`、token ID 入口、BF16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
+| M1 · 文本与权重（已完成） | `tokenize`、token ID 入口、BF16/F16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
 | M2 · 前四层（已完成） | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
 | M3 · v0.1（已完成） | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
 | M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮 C++ 消息、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
-| M5 · 量化与模型适配 | 先支持 F16 和 Q8_0，再按真实 Q4_K_M 文件补齐 Q4_K、Q5_K、Q6_K 等混合编码，逐步验证到 9B | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。9B 在容量足够的 CPU 或单卡环境验收 |
+| M5 · 量化与模型适配 | 先支持 Q8_0，再按真实 Q4_K_M 文件补齐 Q4_K、Q5_K、Q6_K 等混合编码，逐步验证到 9B | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。9B 在容量足够的 CPU 或单卡环境验收 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |
 
 M3 后可独立推进 CPU 量化与 CUDA。流式解码、temperature、top-k 和 top-p 也可从此时逐项加入。性能优化以可复现的基线为前提，先测量，再决定是否引入算子融合、CUDA Graph 或前缀复用。

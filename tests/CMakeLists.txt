@@ -96,7 +96,7 @@ if(LUMEN_CHAT)
     cli_test(generate_no_chat 2 "conflicting generate option" generate generation.gguf --prompt x --system s)
 endif()
 
-set(LUMEN_TEST_MODEL "" CACHE FILEPATH "Optional Unsloth Qwen3.5-0.8B-BF16.gguf for reference tests")
+set(LUMEN_TEST_MODEL "" CACHE FILEPATH "Optional Qwen3.5-0.8B BF16 or F16 GGUF for reference tests")
 if(LUMEN_TEST_MODEL)
     add_executable(lumen_reference_tests reference_test.cpp)
     target_include_directories(lumen_reference_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")

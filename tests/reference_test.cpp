@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <stdexcept>
 
 namespace lumen::test {
 namespace {
@@ -63,12 +64,26 @@ TEST(Qwen35Reference, RendersGgufChatHistoryAndMatchesPromptIds) {
 }
 #endif
 
-TEST(Qwen35Reference, ReadsAcrossBf16BlocksAndSeeksToF32) {
+// These two reference files have a common F32 subset and differ in matrix storage.
+// Select the baseline by the actual embedding type, independently of the filename.
+auto has_f16_embeddings(const WeightReader& reader) -> bool {
+    const auto* tensor = reader.document().find_tensor("token_embd.weight");
+    if (!tensor ||
+        (tensor->type != ggufpp::tensor_type::bf16 && tensor->type != ggufpp::tensor_type::f16)) {
+        throw std::runtime_error("reference model needs BF16 or F16 embeddings");
+    }
+    return tensor->type == ggufpp::tensor_type::f16;
+}
+
+TEST(Qwen35Reference, ReadsAcrossHalfPrecisionBlocksAndSeeksToF32) {
     WeightReader reader{LUMEN_TEST_MODEL};
     std::vector<float> rows(32769);
     reader.read("token_embd.weight", 0, rows);
     EXPECT_EQ(rows[16383], -0.0159912109375F);
     EXPECT_EQ(rows[16384], -0.0089111328125F);
+    // A real subnormal in the F16 file, rounded from the BF16 source.
+    EXPECT_EQ(rows[24031],
+              has_f16_embeddings(reader) ? 2.8014183044433594e-6F : 2.7865171432495117e-6F);
     EXPECT_EQ(rows[32768], 0.0026702880859375F);
     const auto norm = reader.load("output_norm.weight");
     ASSERT_EQ(norm.size(), 1024U);
@@ -83,7 +98,7 @@ TEST(Qwen35Reference, ProjectsSelectedRealEmbeddingRows) {
     EXPECT_EQ(row[0], 0.013671875F);
     EXPECT_EQ(row[2], -0.017822265625F);
 
-    // Independently decoded BF16 rows, dot products accumulated in double.
+    // Independently decoded rows give the same three dot products in double.
     // This isolates the output head and deliberately bypasses the decoder layers.
     const auto logits = model.project(row);
     ASSERT_EQ(logits.size(), 248320U);
@@ -101,7 +116,7 @@ auto norm(std::span<const float> values) -> double {
 }
 
 TEST(Qwen35Reference, FourTokenDecoderTraceAndReset) {
-    // Independent FP64 reference, in [token, layer] order. For a linear layer
+    // FP64 checkpoints from the BF16 file also bound the F16 trace. For a linear layer
     // compare convolution and recurrent state; for full attention compare K and V.
     struct Expected {
         double first, hidden_norm, state_a_norm, state_b_norm;
@@ -160,14 +175,14 @@ TEST(Qwen35Reference, FourTokenDecoderTraceAndReset) {
 }
 
 TEST(Qwen35Reference, FullDecoderOnFixedGreedyHistory) {
-    // llama.cpp CPU, same BF16 GGUF, FP32 KV, one token at a time. Keep the
+    // llama.cpp CPU with each GGUF, FP32 KV, one token at a time. Keep the
     // history fixed even on a mismatch so the first divergence is observable.
     struct Expected {
         std::array<TokenId, 5> top;
         std::array<float, 5> scores;
         float zero, eos;
     };
-    constexpr std::array<Expected, 5> expected{{
+    constexpr std::array<Expected, 5> bf16{{
         {{3709, 198, 95849, 95761, 1710},
          {16.168293F, 14.181410F, 14.010608F, 13.946752F, 13.910212F},
          9.244040F,
@@ -189,6 +204,29 @@ TEST(Qwen35Reference, FullDecoderOnFixedGreedyHistory) {
          6.660130F,
          11.027437F},
     }};
+    constexpr std::array<Expected, 5> f16{{
+        {{3709, 198, 95849, 95761, 1710},
+         {16.1660366F, 14.1791649F, 14.0115471F, 13.9501305F, 13.9076996F},
+         9.24584579F,
+         11.6237106F},
+        {{100590, 95761, 198, 95772, 95849},
+         {13.586894F, 13.4840069F, 12.8875017F, 12.7745771F, 12.7491798F},
+         4.92412472F,
+         9.6934824F},
+        {{102612, 108541, 110556, 95849, 97486},
+         {17.0861664F, 16.7952824F, 15.6804562F, 15.3809681F, 14.9045935F},
+         5.39245033F,
+         10.0831079F},
+        {{97486, 145755, 99470, 103619, 96065},
+         {18.0665245F, 17.6862793F, 16.9350567F, 16.3046227F, 16.224762F},
+         5.74891424F,
+         8.82661629F},
+        {{99470, 96239, 104415, 145755, 96891},
+         {19.0751534F, 17.0026512F, 16.3239326F, 16.2668114F, 16.2504044F},
+         6.6393671F,
+         11.0301247F},
+    }};
+    const auto& expected = has_f16_embeddings(WeightReader{LUMEN_TEST_MODEL}) ? f16 : bf16;
     CpuModel model{LUMEN_TEST_MODEL};
     ASSERT_EQ(model.eos_id(), 248046U);
     auto sequence = model.start_sequence();
