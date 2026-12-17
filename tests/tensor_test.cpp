@@ -1,4 +1,4 @@
-#include "core/tensor_view.hpp"
+#include "core/tensor.hpp"
 
 #include <gtest/gtest.h>
 
@@ -71,6 +71,40 @@ TEST(TensorView, ChecksShapeAndEachIndexBeforeTakingASlice) {
     EXPECT_THROW((void)kv.slice(0, 2), std::out_of_range);
     EXPECT_THROW((void)kv.slice(-1), std::out_of_range);
     EXPECT_THROW((void)kv.slice(0, 0, 0), std::out_of_range);
+}
+
+template <typename T>
+concept BorrowsTemporary = requires { T{Shape{1}}.view(); };
+
+TEST(Tensor, MovesStorageAndKeepsConstViewsReadOnly) {
+    static_assert(!std::is_copy_constructible_v<Tensor<float>>);
+    static_assert(!std::is_copy_assignable_v<Buffer<float>>);
+    static_assert(std::is_nothrow_move_constructible_v<Tensor<float>>);
+    static_assert(!BorrowsTemporary<Tensor<float>>);
+    Tensor<float> weights{{3, 4}};
+    const auto data = weights.view().span().data();
+    weights.view().slice(1).span()[2] = 3.F;
+    const auto moved = std::move(weights);
+    static_assert(std::same_as<decltype(moved.view()), TensorView<const float>>);
+    EXPECT_EQ(moved.view().span().data(), data);
+    EXPECT_EQ(moved.view().span()[6], 3.F);
+    EXPECT_EQ(moved.view().span()[0], 0.F);
+}
+
+TEST(Tensor, CopiesExplicitlyAndRejectsShapeOrByteOverflow) {
+    Tensor<BFloat16> original{{2, 3}};
+    original.view().span()[0].bits = 0x3f80;
+    auto other = clone(original);
+    EXPECT_NE(original.view().span().data(), other.view().span().data());
+    other.view().span()[0].bits = 0;
+    EXPECT_EQ(original.view().span()[0].bits, 0x3f80);
+    copy(other, original);
+    copy(other, other);
+    EXPECT_EQ(other.view().span()[0].bits, 0x3f80);
+    Tensor<BFloat16> transposed{{3, 2}};
+    EXPECT_THROW(copy(transposed, original), std::invalid_argument);
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    EXPECT_THROW((void)Tensor<float>{{max}}, std::overflow_error);
 }
 } // namespace
 } // namespace lumen

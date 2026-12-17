@@ -28,7 +28,7 @@ template <TensorElement T, Device D = Device::cpu> class TensorView {
         requires(std::is_const_v<T> && std::same_as<U, std::remove_const_t<T>>)
     TensorView(TensorView<U, D> other) : data_{other.data_}, shape_{other.shape_} {}
 
-    [[nodiscard]] auto shape() const noexcept -> const Shape& { return shape_; }
+    [[nodiscard]] auto shape() const noexcept -> Shape { return shape_; }
     [[nodiscard]] auto numel() const noexcept -> std::size_t { return shape_.numel(); }
     [[nodiscard]] auto span() const noexcept -> std::span<T>
         requires(D == Device::cpu)
