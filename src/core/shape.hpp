@@ -2,6 +2,7 @@
 
 #include "dtype.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <initializer_list>
@@ -11,7 +12,7 @@
 
 namespace lumen {
 
-// Logical dimensions are independent of a view’s physical strides.
+// Logical dimensions are independent of a view's physical strides.
 class Shape {
   public:
     static constexpr std::size_t max_rank = 4;
@@ -66,4 +67,19 @@ class Shape {
     std::size_t rank_;
     std::size_t numel_{1};
 };
+
+// Align trailing axes, treating missing leading dimensions as singletons.
+[[nodiscard]] inline auto broadcast_shape(const Shape& a, const Shape& b) -> Shape {
+    const auto rank = std::max(a.rank(), b.rank());
+    std::array<std::size_t, Shape::max_rank> dims{};
+    for (std::size_t i = 0; i < rank; ++i) {
+        const auto x = i < a.rank() ? a[a.rank() - 1 - i] : 1;
+        const auto y = i < b.rank() ? b[b.rank() - 1 - i] : 1;
+        if (x != y && x != 1 && y != 1) {
+            throw std::invalid_argument("incompatible tensor dimensions for broadcasting");
+        }
+        dims[rank - 1 - i] = std::max(x, y);
+    }
+    return Shape(std::span{dims}.first(rank));
+}
 } // namespace lumen

@@ -111,6 +111,24 @@ template <TensorElement T, Device D = Device::cpu> class TensorView {
         return data_[distance];
     }
 
+    // Expanded axes keep reading the same element. The result is read-only
+    // even for mutable input, since multiple logical indices can alias.
+    [[nodiscard]] auto broadcast_to(Shape target) const -> TensorView<const T, D> {
+        if (target.rank() < shape_.rank()) {
+            throw std::invalid_argument("broadcast cannot remove axes");
+        }
+        const auto leading = target.rank() - shape_.rank();
+        Strides strides{};
+        for (std::size_t i = 0; i < shape_.rank(); ++i) {
+            if (shape_[i] == target[leading + i]) {
+                strides[leading + i] = strides_[i];
+            } else if (shape_[i] != 1) {
+                throw std::invalid_argument("broadcast can only expand singleton axes");
+            }
+        }
+        return TensorView<const T, D>(data_, target, strides);
+    }
+
     [[nodiscard]] auto reshape(Shape shape) const -> TensorView {
         if (shape == shape_) {
             return *this;
