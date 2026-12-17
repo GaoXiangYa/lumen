@@ -49,6 +49,8 @@ cli_test(context_zero 2 "positive integer" inspect tiny.gguf --context 0)
 cli_test(context_invalid 2 "positive integer" inspect tiny.gguf --context 4x)
 cli_test(unknown_flag 2 "Invalid argument" inspect tiny.gguf --unknown)
 
+cli_test(trace 0 "position=0 token=0;layer=0 DeltaNet conv=16 recurrent=8;layer=3 FullAttention keys=2 values=2;position=1 token=1;layer=3 FullAttention keys=4 values=4;hidden=4 h[0]=" trace decoder.gguf --ids 0,1)
+cli_test(trace_invalid_id 1 "outside vocabulary" trace decoder.gguf --ids 3)
 cli_test(embedding 0 "-1,0,2,1;1,-2,0.5,0" embed numeric.gguf --ids 2,0)
 cli_test(projection 0 "1,-4,30" project explicit.gguf --hidden 1,2,3,4)
 cli_test(bad_id 1 "outside vocabulary" embed numeric.gguf --ids 3)

@@ -17,6 +17,7 @@ void write_sample(const std::filesystem::path& path, Sample sample) {
 
 auto main() -> int {
     write_sample("tiny.gguf", Sample::normal);
+    write_sample("decoder.gguf", Sample::decoder);
     write_sample("numeric.gguf", Sample::numeric);
     write_sample("tokenizer.gguf", Sample::tokenizer);
     write_sample("explicit.gguf", Sample::explicit_layers);

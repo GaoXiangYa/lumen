@@ -22,9 +22,11 @@ constexpr std::string_view usage =
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
     "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
 #ifdef LUMEN_TOKENIZER
+    "       lumen trace MODEL.gguf --text TEXT [--literal]\n"
     "       lumen tokenize MODEL.gguf --text TEXT [--literal]\n"
     "       lumen detokenize MODEL.gguf --ids ID,ID,...\n"
 #endif
+    "       lumen trace MODEL.gguf --ids ID,ID,...\n"
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
     "       lumen project MODEL.gguf --hidden X,X,...\n";
 
@@ -87,22 +89,68 @@ auto inspect_options(Args args) -> lumen::InspectOptions {
     return options;
 }
 
+#ifdef LUMEN_TOKENIZER
+auto tokenize(const char* path, Args args) -> std::vector<lumen::TokenId> {
+    const bool literal = args.size() == 3 && args[2] == std::string_view{"--literal"};
+    if ((args.size() != 2 && !literal) || args[0] != std::string_view{"--text"}) {
+        throw UsageError("expected --text TEXT [--literal]");
+    }
+    const auto mode = literal ? lumen::SpecialTokens::literal : lumen::SpecialTokens::recognize;
+    return lumen::Tokenizer{path}.encode(args[1], mode);
+}
+#endif
+
+void trace(const char* path, Args args) {
+    std::vector<lumen::TokenId> ids;
+#ifdef LUMEN_TOKENIZER
+    if (!args.empty() && args.front() == std::string_view{"--text"}) {
+        ids = tokenize(path, args);
+    } else
+#endif
+    {
+        ids = parse_list<lumen::TokenId>(args, "--ids");
+    }
+    if (ids.empty()) {
+        throw UsageError("trace needs at least one token");
+    }
+
+    auto sequence = lumen::CpuModel{path}.start_sequence();
+    for (const auto id : ids) {
+        sequence.step(id);
+        std::cout << "position=" << sequence.position() - 1 << " token=" << id << '\n';
+        for (std::size_t i = 0; i < sequence.layer_count(); ++i) {
+            const auto layer = sequence.layer(i);
+            double squares = 0;
+            for (double value : layer.hidden) {
+                squares += value * value;
+            }
+            std::cout << "  layer=" << i;
+            if (!layer.recurrent.empty()) {
+                std::cout << " DeltaNet conv=" << layer.convolution.size()
+                          << " recurrent=" << layer.recurrent.size();
+            } else {
+                std::cout << " FullAttention keys=" << layer.keys.size()
+                          << " values=" << layer.values.size();
+            }
+            std::cout << " hidden=" << layer.hidden.size() << " h[0]=" << layer.hidden.front()
+                      << " L2=" << std::sqrt(squares) << '\n';
+        }
+    }
+}
+
 void run(std::string_view command, const char* path, Args args) {
     std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
     if (command == "inspect") {
         lumen::inspect(path, inspect_options(args), std::cout);
 #ifdef LUMEN_TOKENIZER
     } else if (command == "tokenize") {
-        const bool literal = args.size() == 3 && args[2] == std::string_view{"--literal"};
-        if ((args.size() != 2 && !literal) || args[0] != std::string_view{"--text"}) {
-            throw UsageError("expected --text TEXT [--literal]");
-        }
-        const auto mode = literal ? lumen::SpecialTokens::literal : lumen::SpecialTokens::recognize;
-        print_row<lumen::TokenId>(lumen::Tokenizer{path}.encode(args[1], mode));
+        print_row<lumen::TokenId>(tokenize(path, args));
     } else if (command == "detokenize") {
         const auto ids = parse_list<lumen::TokenId>(args, "--ids");
         std::cout << lumen::Tokenizer{path}.decode(ids);
 #endif
+    } else if (command == "trace") {
+        trace(path, args);
     } else if (command == "embed") {
         const auto ids = parse_list<lumen::TokenId>(args, "--ids");
         lumen::CpuModel model{path};
