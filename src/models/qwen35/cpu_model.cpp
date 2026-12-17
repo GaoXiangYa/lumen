@@ -42,11 +42,7 @@ struct CpuModel::Impl {
             if (config.mtp_layers && tensor.name.starts_with(mtp_prefix)) {
                 continue;
             }
-            if (tensor.type != ggufpp::tensor_type::bf16 &&
-                tensor.type != ggufpp::tensor_type::f32) {
-                throw std::runtime_error(tensor.name + ": expected bf16 or f32, got " +
-                                         std::string{ggufpp::layout_of(tensor.type)->name});
-            }
+            WeightReader::check_encoding(tensor);
         }
     }
 };

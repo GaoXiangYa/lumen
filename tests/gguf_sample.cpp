@@ -11,6 +11,12 @@
 namespace lumen::test {
 namespace {
 using Bytes = std::string;
+constexpr std::uint32_t f32 = 0, f16 = 1, i16 = 25, bf16 = 30;
+
+void u16(Bytes& out, std::uint16_t value) {
+    out.push_back(static_cast<char>(value & 0xffU));
+    out.push_back(static_cast<char>(value >> 8));
+}
 
 void u32(Bytes& out, std::uint32_t value) {
     for (int i = 0; i < 4; ++i) {
@@ -145,16 +151,16 @@ auto make_gguf(Sample sample) -> std::string {
     std::uint64_t tensors = 0;
     std::size_t element = 0;
     const auto tensor = [&](const std::string& name, std::initializer_list<std::uint32_t> shape,
-                            bool bf16 = false) {
+                            std::uint32_t type = f32) {
         ++tensors;
         string_field(directory, name);
         u32(directory, static_cast<std::uint32_t>(shape.size()));
-        std::size_t bytes = bf16 ? 2 : 4;
+        std::size_t bytes = type == f32 ? 4 : 2;
         for (auto dim : shape) {
             u64(directory, dim);
             bytes *= dim;
         }
-        u32(directory, bf16 ? (sample == Sample::unsupported_encoding ? 1 : 30) : 0);
+        u32(directory, type);
         align(data);
         u64(directory, data.size());
         if (generation && !name.starts_with("blk.")) {
@@ -186,14 +192,24 @@ auto make_gguf(Sample sample) -> std::string {
             data.resize(data.size() + bytes);
         }
     };
-    tensor("token_embd.weight", {4, vocab_size}, !generation);
-    if (sample == Sample::numeric || explicit_layers || decoder) {
+    const auto embedding_type = generation                               ? f32
+                                : sample == Sample::unsupported_encoding ? i16
+                                : sample == Sample::f16                  ? f16
+                                                                         : bf16;
+    tensor("token_embd.weight", {4, vocab_size}, embedding_type);
+    if (sample == Sample::f16) {
+        data.clear();
+        // Same rows as the BF16 fixture, encoded directly as IEEE binary16.
+        for (auto bits :
+             {0x3c00, 0xc000, 0x3800, 0, 0, 0x3c00, 0, 0x4000, 0xbc00, 0, 0x4000, 0x3c00}) {
+            u16(data, static_cast<std::uint16_t>(bits));
+        }
+    } else if (sample == Sample::numeric || explicit_layers || decoder) {
         // Three non-square embedding rows stored as little-endian BF16.
         data.clear();
         for (float value : {1.F, -2.F, 0.5F, 0.F, 0.F, 1.F, 0.F, 2.F, -1.F, 0.F, 2.F, 1.F}) {
             const auto bits = std::bit_cast<std::uint32_t>(value);
-            data.push_back(static_cast<char>(bits >> 16));
-            data.push_back(static_cast<char>(bits >> 24));
+            u16(data, static_cast<std::uint16_t>(bits >> 16));
         }
     }
     tensor("output_norm.weight", {4});
@@ -261,6 +277,16 @@ auto make_gguf(Sample sample) -> std::string {
         tensor(prefix + "ssm_out.weight", {4, 4});
     }
 
+    if (sample == Sample::f16) {
+        // Exercise both formats in one file, including reads across block boundaries.
+        for (const auto type : {f16, bf16}) {
+            tensor(type == f16 ? "test.f16" : "test.bf16", {65536}, type);
+            data.resize(data.size() - 65536 * 2);
+            for (unsigned bits = 0; bits < 65536; ++bits) {
+                u16(data, static_cast<std::uint16_t>(bits));
+            }
+        }
+    }
     if (deep) {
         tensor("blk.8.nextn.eh_proj.weight", {8, 4});
     }

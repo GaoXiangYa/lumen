@@ -8,6 +8,7 @@ enum class Sample {
     normal,
     tokenizer,
     numeric,
+    f16,
     decoder,
     fused_decoder,
     deep_decoder,

@@ -1,6 +1,7 @@
 #include <lumen/inspect.hpp>
 
 #include "models/qwen35/model.hpp"
+#include "weight_reader.hpp"
 #include <ggufpp/file.hpp>
 
 #include <algorithm>
@@ -33,8 +34,8 @@ void print_directory(const ggufpp::Document& doc, bool list_tensors, std::ostrea
         << " excluding padding)\n";
     for (const auto& [type, count] : counts) {
         out << "  " << ggufpp::layout_of(type)->name << ": " << count;
-        if (type != ggufpp::tensor_type::bf16 && type != ggufpp::tensor_type::f32) {
-            out << " (inspection only, CPU requires BF16/F32)";
+        if (!WeightReader::supports(type)) {
+            out << " (inspection only, CPU requires BF16/F16/F32)";
         }
         out << '\n';
     }

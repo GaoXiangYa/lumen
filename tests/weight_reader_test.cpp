@@ -1,7 +1,12 @@
 #include "io/weight_reader.hpp"
 #include "sample_file.hpp"
+#include <lumen/inspect.hpp>
 
 #include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <sstream>
 #include <stdexcept>
 
 namespace lumen::test {
@@ -25,6 +30,48 @@ TEST(WeightReader, OffsetsCountElementsForBothEncodings) {
     EXPECT_NO_THROW(reader.read("output_norm.weight", 4, {}));
     EXPECT_THROW(reader.read("output_norm.weight", 3, values), std::out_of_range);
     EXPECT_THROW(reader.read("token_embd.weight", UINT64_MAX, values), std::out_of_range);
+}
+
+TEST(WeightReader, DecodesAllHalfPrecisionBitPatternsAcrossBlocks) {
+    const SampleFile sample{Sample::f16};
+    WeightReader reader{sample.path()};
+    const auto fp = reader.load("test.f16");
+    const auto bf = reader.load("test.bf16");
+    ASSERT_EQ(fp.size(), 65536U);
+    ASSERT_EQ(bf.size(), fp.size());
+    for (std::uint32_t bits = 0; bits < fp.size(); ++bits) {
+        ASSERT_EQ(std::bit_cast<std::uint32_t>(bf[bits]), bits << 16) << bits;
+        const int exponent = static_cast<int>((bits >> 10) & 31U);
+        const unsigned fraction = bits & 1023U;
+        const bool negative = (bits & 0x8000U) != 0;
+        const float value = fp[bits];
+        ASSERT_EQ(std::signbit(value), negative) << bits; // Includes both zeros.
+        if (exponent == 31) {
+            ASSERT_TRUE(fraction ? std::isnan(value) : std::isinf(value)) << bits;
+        } else {
+            // The binary16 value formula is independent of the reader's bit expansion.
+            const double expected = exponent == 0 ? std::ldexp(fraction, -24)
+                                                  : std::ldexp(1024U + fraction, exponent - 25);
+            ASSERT_EQ(std::abs(value), expected) << bits;
+        }
+    }
+
+    std::array<float, 3> slice{};
+    reader.read("test.f16", 16383, slice);
+    EXPECT_EQ(slice, (std::array{1.9990234375F, 2.F, 2.001953125F}));
+    EXPECT_THROW(reader.read("test.f16", 65534, slice), std::out_of_range);
+}
+
+TEST(WeightReader, InspectionAgreesWithSupportedCpuEncodings) {
+    const SampleFile mixed{Sample::f16}, unsupported{Sample::unsupported_encoding};
+    std::ostringstream report;
+    inspect(mixed.path(), {}, report);
+    EXPECT_NE(report.str().find("  f16: 2\n"), std::string::npos);
+    EXPECT_NE(report.str().find("  bf16: 1\n"), std::string::npos);
+    EXPECT_EQ(report.str().find("inspection only"), std::string::npos);
+    std::ostringstream other;
+    inspect(unsupported.path(), {}, other);
+    EXPECT_NE(other.str().find("i16: 1 (inspection only"), std::string::npos);
 }
 
 TEST(WeightReader, RejectsMissingAndUnsupportedTensors) {

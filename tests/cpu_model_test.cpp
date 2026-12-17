@@ -38,6 +38,16 @@ TEST(CpuModel, TiedProjectionUsesEmbeddingRowsWithoutSoftmax) {
     EXPECT_THROW((void)model.project(std::array{1.F, 2.F}), std::invalid_argument);
 }
 
+TEST(CpuModel, F16EmbeddingAndTiedProjectionMatchBf16ForExactValues) {
+    const SampleFile fp{Sample::f16};
+    const SampleFile bf{Sample::numeric};
+    CpuModel model{fp.path()}, reference{bf.path()};
+    constexpr std::array<TokenId, 3> ids{2, 0, 1};
+    EXPECT_EQ(model.embed(ids), reference.embed(ids));
+    const auto row = model.embed(std::array<TokenId, 1>{0});
+    EXPECT_EQ(model.project(row), reference.project(row));
+}
+
 TEST(CpuModel, IndependentProjectionUsesOutputMatrix) {
     const SampleFile sample{Sample::explicit_layers};
     CpuModel model{sample.path()};

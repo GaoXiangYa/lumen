@@ -15,6 +15,9 @@ class WeightReader {
   public:
     explicit WeightReader(const std::filesystem::path& path) : file_{ggufpp::File::open(path)} {}
 
+    [[nodiscard]] static auto supports(ggufpp::tensor_type type) noexcept -> bool;
+    static void check_encoding(const ggufpp::tensor_info& tensor);
+
     [[nodiscard]] auto document() const noexcept -> const ggufpp::Document& {
         return file_.document();
     }
