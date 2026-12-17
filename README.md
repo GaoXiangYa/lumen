@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已支持多轮流式对话和 CPU 性能基准。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
+**已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
 
 ## 直接对话
 
@@ -421,7 +421,7 @@ CPP
 | [全注意力](src/models/qwen35/full_attention.cpp) | KV 的形状为 `[位置, KV 头, 特征]`。底层向量按需增长，每次追加完成后重新创建视图，避免扩容使指针失效 |
 | [DeltaNet](src/models/qwen35/delta_net.cpp) | 递推矩阵为 `[V 头, K 特征, V 特征]`。先按 V 头切出矩阵，再按 K 特征取行。卷积核宽度为 1 时，历史向量保持为空 |
 
-类型参数决定元素编码和设备。CPU 使用 `TensorView<const float>` 读权重，使用 `TensorView<float>` 写状态。一维 CPU 算子继续使用 `std::span`。`Float16` 和 `BFloat16` 分别保存两种 16 位编码，现有 GGUF 解码和 FP32 累加规则保持不变。`Device::cuda` 目前只定义类型边界，设备视图没有主机 `span()` 接口。设备分配与传输留给 M4.1。
+类型参数决定元素编码和设备。CPU 使用 `TensorView<const float>` 读权重，使用 `TensorView<float>` 写状态。一维 CPU 算子继续使用 `std::span`。`Float16` 和 `BFloat16` 分别保存两种 16 位编码，现有 GGUF 解码和 FP32 累加规则保持不变。`Device::cuda` 视图没有主机 `span()` 接口。设备分配与传输见 [CUDA Runtime 封装](src/backends/cuda/runtime.hpp)。
 
 运行 `ctest --test-dir build -R '^(Shape|TensorView|Tensor|Broadcast|CpuOps|FullAttention|DeltaNet)\.' --output-on-failure` 可验证边界条件与手算样例。重构前后还做了 [0.8B 零容差对照](eval/README.md#m37-重构回归)。
 
@@ -496,9 +496,52 @@ done
 - `DefaultAndTopOneMatchGreedyContinuation` 检查默认参数和正温度 Top-K=1 在同一个提示词下是否生成参考的前 5 个 ID。
 - `FullDecoderOnFixedGreedyHistory` 保留前 5 次生成决策的对照数据。每步校验贪心 ID、Top-5 集合，以及这 5 个 ID、ID 0 和 EOS 的原始分数，抽样分数的绝对容差为 0.05。
 
+## 单卡 CUDA 推理
+
+默认构建只启用 CPU。启用 CUDA 需要支持 C++20 的 NVCC 和 NVIDIA GPU。下例在 RTX 3060 Ti 上使用架构号 86。其他显卡请替换架构号，或省略 `CMAKE_CUDA_ARCHITECTURES` 使用编译器默认值。CPU 仍为默认后端，指定 `--device cuda` 后若设备不可用会直接报错。
+
+```sh
+cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release \
+    -DLUMEN_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build-cuda --parallel
+ctest --test-dir build-cuda --output-on-failure
+
+model=/path/to/Qwen3.5-0.8B-F16.gguf
+./build-cuda/lumen generate "$model" --device cuda --ids 114033,134780,96948 --max-new-tokens 5
+./build-cuda/lumen chat "$model" --device cuda --prompt "中国的首都是哪里？" --thinking off
+./build-cuda/lumen-cli "$model" --device cuda --show-reuse
+./build-cuda/lumen-bench "$model" --device cuda -p 128 -n 32 -w 1 -r 3 -o json
+```
+
+CUDA 后端使用手写 kernel，依赖 CUDA Runtime，不链接 cuBLAS。加载时由主机按块或按层解码 GGUF，将 FP32 权重上传一次。共享词嵌入和输出投影的模型只保留一份表。推理时权重、工作区、KV、卷积历史和递推矩阵都在显存中。分词、模板、调度和采样仍在主机上执行，每次采样前回传全词表 FP32 logits。使用 `--layers` 评估时还会显式回传各层隐藏向量。
+
+C++ 调用方可通过[后端工厂](include/lumen/cuda_backend.hpp)选择预填充块大小。每个会话有独立的流和缓存。同一模型的多个会话仍需串行调用。
+
+```cpp
+#include <lumen/cuda_backend.hpp>
+#include <lumen/engine.hpp>
+
+lumen::Engine engine{lumen::make_cuda_backend(model_path, 32)};
+auto session = engine.start_session();
+auto result = session.generate(prompt_ids);
+```
+
+| 阅读入口 | 观察重点 |
+| --- | --- |
+| [设备内存与流](src/backends/cuda/runtime.hpp) | 设备缓冲区独占显存，传输与 kernel 使用显式流，返回主机数据前同步 |
+| [矩阵乘](src/backends/cuda/matrix.cu) | 单 token 的 GEMV 每个 warp 计算一行。多 token 的 GEMM 用 16×16 共享内存分块计算 `X Wᵀ`，边缘补零 |
+| [基础算子](src/backends/cuda/ops.cu) | RMSNorm、L2Norm、Softmax 按行归约。RoPE 仅旋转前缀，逐元素运算支持广播与带步长的输入 |
+| [全注意力](src/backends/cuda/attention.cu) | 拆分交错的 Q 和门，旋转 Q/K，按位置写入 KV，分组读取可见前缀 |
+| [DeltaNet](src/backends/cuda/delta_net.cu) | 每个通道维护卷积历史，每个 V 头独立按列更新递推矩阵，按 K 头数循环映射 |
+| [整模前向](src/models/qwen35/cuda_model.cpp) | 默认每块最多 32 个 token，投影和 FFN 成批计算，注意力依次更新状态。KV 按需扩容，重置时清空递推状态并从第 0 个位置覆盖 KV |
+
+预填充块大小设为 1 可观察逐 token 路径。设置 `should_stop` 的请求会逐个处理提示词 ID，以便在每步之间检查取消。交互程序采用这条路径。基准测试的预填充和解码计时包含流同步，`peak_rss_mib` 只表示主机常驻内存，`--profile` 和多线程行并行仅供 CPU 使用。
+
+实测范围为 Qwen3.5-0.8B 的两份半精度 GGUF，参见[整模数值、显存与吞吐记录](eval/README.md#单卡-cuda-对照)。显存预算需按 FP32 权重计算。更大模型和量化文件尚未验证。
+
 ## 第一个可用版本
 
-**v0.1 在 CPU 上用一个 Qwen3.5-0.8B GGUF 文件完成单请求、纯文本、贪心生成。** 读者可以查看输入 token、逐层张量形状、状态占用和下一 token 的候选分数。保留这条参考路径，后续 CUDA、量化和批处理都用它做对照。
+**v0.1 在 CPU 上用一个 Qwen3.5-0.8B GGUF 文件完成单请求、纯文本、贪心生成。** 读者可以查看输入 token、逐层张量形状、状态占用和下一 token 的候选分数。保留这条参考路径，CUDA、量化和批处理都用它做对照。
 
 | 范围 | 设计选择 |
 | --- | --- |
@@ -508,7 +551,7 @@ done
 | 使用方式 | 离线 CLI 和小型 C++ API 支持聊天消息、原始文本和 token ID。`lumen-cli` 支持多轮流式输出，批量请求留待后续 |
 | 工程 | C++20、CMake、GoogleTest、CTest。CUDA 可选，CPU 构建无需 CUDA Toolkit。推理运行时不依赖 Python、PyTorch 或 llama.cpp |
 
-CPU 命令已可用，第二条 CUDA 命令是 M4 的验收目标。
+启用 CUDA 的构建支持以下两条命令。
 
 ```sh
 lumen generate model.gguf --device cpu --prompt "春天的第一场雨" --max-new-tokens 32 --greedy
@@ -546,7 +589,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | 递推矩阵 | 18 层 × 16 个 V 头 × 128 × 128 × 4 字节 | 18 MiB |
 | 卷积历史 | 18 层 × 3 步 × 6144 通道 × 4 字节 | 约 1.27 MiB |
 
-因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。CPU 参考版使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配还受容器容量影响。M4.2 首轮整模实验用 0.8B、单请求、4096 个位置验证估算与实测差异。
+因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。当前 CPU 和 CUDA 后端均使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配还受容器容量影响。[4096 个位置的 CUDA 实验](eval/README.md#单卡-cuda-对照)同时记录了进程显存用量。
 
 ## 模块与所有权
 
@@ -560,11 +603,11 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | `src/tokenizer/` | 从 GGUF 构建分词器，负责文本与 ID 转换。聊天模板和停止策略单独处理 |
 | `src/core/` | `Buffer` 拥有内存，`TensorView` 借用数据并记录形状、布局、类型和设备。只实现模型用到的操作 |
 | `src/models/qwen35/` | 将 GGUF 映射为 `ModelConfig` 和只读 `Weights`，用普通 C++ 函数表达解码层和前向流程 |
-| `src/backends/cpu/`、`src/backends/cuda/` | 共享算子语义和形状约定。CPU 保留朴素参考实现，CUDA 用 cuBLAS 做矩阵乘，自写关键教学算子 |
+| `src/backends/cpu/`、`src/backends/cuda/` | 共享算子语义和形状约定。CPU 保留朴素参考实现，CUDA 的矩阵乘、归约、注意力与逐元素运算都使用手写 kernel |
 | `src/runtime/` | `Engine` 和各个 `Session` 共享 `Backend`，每个会话独占一个 `BackendSequence`。序列管理位置、KV、卷积和递推状态。[采样模块](src/runtime/sampler.cpp)根据后端返回的 logits 选择下一个 ID |
 | `tests/`、`examples/`、`bench/` | 小张量单测、真实模型对照、逐层跟踪示例和分阶段性能测量 |
 
-遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)。文件、内存、CUDA stream 和 cuBLAS handle 用 RAII 管理，优先值语义和独占所有权。主机连续区间用 `std::span`，设备视图禁止主机解引用。显式传递请求状态，避免全局可变上下文。每个算子写明维度顺序、累加精度、是否允许原地修改。错误应给出层号、张量名、预期值和实际值。
+遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)。文件、内存和 CUDA stream 用 RAII 管理，优先值语义和独占所有权。主机连续区间用 `std::span`，设备视图禁止主机解引用。显式传递请求状态，避免全局可变上下文。每个算子写明维度顺序、累加精度、是否允许原地修改。错误应给出层号、张量名、预期值和实际值。
 
 ## 先解决三个兼容性问题
 
@@ -597,7 +640,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ## 交付路线与验收
 
-详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，下一阶段从单卡 CUDA 小张量对照开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
+详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，单卡 CUDA 已完成 0.8B 对照，下一阶段从量化块读取开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
 
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
@@ -612,8 +655,8 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.5 · 会话管理（已实现） | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
 | M3.6 · 正确性评估（已实现） | [固定历史回放和独立生成](eval/README.md)，按模型哈希匹配参考 | 对比全词表、Top-K、贪心 ID 和停止原因。通过人为扰动验证位置和层号 |
 | M3.7 · 基础张量与内存（已实现） | [张量与零拷贝视图](src/core/tensor.hpp)、[非连续布局与广播](#非连续布局与广播)，迁移 CPU 投影、KV 与 DeltaNet | 检查形状、借用和越界。两份 0.8B 权重重构前后逐层与全词表零容差回归通过 |
-| M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
-| M5 · 量化与模型适配 | 先用 0.8B Q4_1 验证，再支持 Q8_0、Q4_0 与 Q4_K_M 所需的混合编码 | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。量化读取可在 M4 前独立开展 |
+| M4 · 单卡 CUDA（已实现） | [手写 CUDA 算子与分块预填充](#单卡-cuda-推理)，权重与状态常驻显存 | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
+| M5 · 量化与模型适配 | 先用 0.8B Q4_1 验证，再支持 Q8_0、Q4_0 与 Q4_K_M 所需的混合编码 | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |
 
 ### 对照与性能测试
