@@ -2,6 +2,7 @@
 #include "cpu.hpp"
 #include "json.hpp"
 #include "qwen35.hpp"
+#include "revision.hpp"
 #include "sha256.hpp"
 #ifdef LUMEN_LLAMA_REVISION
 #include "llama_reference.hpp"
@@ -100,7 +101,7 @@ auto run(std::span<char*> args) -> int {
         throw UsageError("invalid evaluation parameters");
     }
     const std::filesystem::path model = args[2];
-    const std::string build = LUMEN_EVAL_BUILD;
+    const std::string build = "lumen " LUMEN_EVAL_REVISION " " LUMEN_EVAL_BUILD;
     if (recording) {
 #ifdef LUMEN_LLAMA_REVISION
         if (use_llama) {

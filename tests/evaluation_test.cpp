@@ -92,6 +92,8 @@ TEST(Evaluation, FollowsForcedIdsEvenWhenGreedyAndTopKDisagree) {
     const auto report = evaluate(std::make_unique<CpuModel>(file.path()), ref, {200, 0});
     EXPECT_EQ(report.first_difference, 1U);
     EXPECT_FALSE(report.steps.front().top_k_match);
+    EXPECT_EQ(report.steps.front().expected_scores, (std::vector<float>{100.F}));
+    EXPECT_NE(report.steps.front().actual_scores, report.steps.front().expected_scores);
     EXPECT_FALSE(report.generation_match);
     EXPECT_EQ(report.steps[1].errors.max_absolute, 0.);
 }

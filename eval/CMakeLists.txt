@@ -20,17 +20,17 @@ add_library(lumen_eval_json STATIC json.cpp)
 target_link_libraries(lumen_eval_json PUBLIC lumen_evaluation)
 target_include_directories(lumen_eval_json SYSTEM PRIVATE "${json_root}")
 
-execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-if(NOT revision)
-    set(revision "unversioned")
-endif()
+add_custom_target(lumen_eval_revision
+    COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/revision.cmake"
+    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/revision.hpp"
+    VERBATIM)
 add_executable(lumen-eval main.cpp)
+add_dependencies(lumen-eval lumen_eval_revision)
 set_target_properties(lumen-eval PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 target_link_libraries(lumen-eval PRIVATE lumen_core lumen_eval_json)
-target_include_directories(lumen-eval PRIVATE "${PROJECT_SOURCE_DIR}/apps")
+target_include_directories(lumen-eval PRIVATE "${PROJECT_SOURCE_DIR}/apps" "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(lumen-eval PRIVATE
-    LUMEN_EVAL_BUILD="lumen ${revision} ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} $<CONFIG>")
+    LUMEN_EVAL_BUILD="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} $<CONFIG>")
 
 option(LUMEN_LLAMA_REFERENCE "Enable optional offline llama.cpp CPU reference export" OFF)
 if(LUMEN_LLAMA_REFERENCE)

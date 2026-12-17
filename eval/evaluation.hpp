@@ -2,6 +2,14 @@
 
 #include <lumen/engine.hpp>
 
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
 namespace lumen::eval {
 
 struct Plan {
@@ -42,6 +50,8 @@ struct Errors {
 struct Decision {
     std::size_t position{};
     std::vector<TokenId> expected_top, actual_top;
+    std::vector<float> expected_scores, actual_scores;
+    std::size_t layers_compared{};
     Errors errors;
     std::optional<TokenId> first_bad_id;
     std::optional<std::size_t> first_bad_layer;

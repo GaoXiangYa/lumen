@@ -4,6 +4,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace lumen::eval {
@@ -40,7 +41,7 @@ auto start(Backend& backend, const Plan& plan) -> std::unique_ptr<BackendSequenc
 }
 
 auto rank(std::span<const float> scores, std::span<const TokenId> ids, std::size_t k,
-          std::size_t vocab) -> std::vector<TokenId> {
+          std::size_t vocab) -> std::pair<std::vector<TokenId>, std::vector<float>> {
     require(scores.size() >= k && scores.size() == (ids.empty() ? vocab : ids.size()),
             "incorrect score count");
     if (!ids.empty()) {
@@ -59,10 +60,13 @@ auto rank(std::span<const float> scores, std::span<const TokenId> ids, std::size
                           return scores[a] == scores[b] ? id(a) < id(b) : scores[a] > scores[b];
                       });
     order.resize(k);
+    std::vector<float> top_scores;
+    top_scores.reserve(k);
     for (auto& index : order) {
+        top_scores.push_back(scores[index]);
         index = id(index);
     }
-    return order;
+    return {std::move(order), std::move(top_scores)};
 }
 } // namespace
 
@@ -126,10 +130,12 @@ auto evaluate(std::unique_ptr<Backend> backend, const Reference& ref, Tolerance 
         const auto& frame = ref.frames[i];
         Decision step;
         step.position = plan.prompt.size() + i;
-        step.expected_top = rank(frame.scores, frame.ids, plan.top_k, ref.vocab_size);
+        std::tie(step.expected_top, step.expected_scores) =
+            rank(frame.scores, frame.ids, plan.top_k, ref.vocab_size);
         const auto scores = sequence->logits();
         require(sequence->position() == step.position, "incorrect backend position");
-        step.actual_top = rank(scores, {}, plan.top_k, ref.vocab_size);
+        std::tie(step.actual_top, step.actual_scores) =
+            rank(scores, {}, plan.top_k, ref.vocab_size);
         auto expected_set = step.expected_top;
         auto actual_set = step.actual_top;
         std::ranges::sort(expected_set);
@@ -151,9 +157,10 @@ auto evaluate(std::unique_ptr<Backend> backend, const Reference& ref, Tolerance 
             const auto actual = layers(*sequence);
             require(actual.size() == frame.hidden.size(), "incorrect layer count");
             for (std::size_t layer = 0; layer < actual.size(); ++layer) {
-                if (compare(frame.hidden[layer], actual[layer], tolerance).first_bad) {
+                ++step.layers_compared;
+                if (compare(frame.hidden[layer], actual[layer], tolerance).first_bad &&
+                    !step.first_bad_layer) {
                     step.first_bad_layer = layer;
-                    break;
                 }
             }
         }
