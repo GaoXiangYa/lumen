@@ -48,7 +48,7 @@ __global__ void flash_attention(const float* packed, Plane keys, Plane values, f
     const int lane = threadIdx.x % tile, warp = threadIdx.x / tile;
     const auto head = blockIdx.x % heads;
     const auto first = blockIdx.x / heads * Rows;
-    const int count = rows - first < Rows ? static_cast<int>(rows - first) : Rows;
+    const int count = Rows == 1 ? 1 : (rows - first < Rows ? static_cast<int>(rows - first) : Rows);
     const auto length = position + first + count;
     const auto kv_offset = head / group * dim;
     const auto qw = heads * dim;
@@ -56,6 +56,7 @@ __global__ void flash_attention(const float* packed, Plane keys, Plane values, f
 
     __shared__ float query[Rows][max_dim], scores[Rows][tile];
     __shared__ float correction[Rows], denominator[Rows];
+    __shared__ const float* key_rows[tile];
     __shared__ const float* value_rows[tile];
     float acc[Rows][features]{};
     float maximum = -CUDART_INF_F, sum = 0;
@@ -66,9 +67,16 @@ __global__ void flash_attention(const float* packed, Plane keys, Plane values, f
 
     for (std::size_t start = 0; start < length; start += tile) {
         const int size = length - start < tile ? static_cast<int>(length - start) : tile;
+        // Resolve the page table once per key, in parallel across the tile.
+        if (threadIdx.x < size) {
+            const auto t = start + threadIdx.x;
+            key_rows[threadIdx.x] = keys.row(t) + kv_offset;
+            value_rows[threadIdx.x] = values.row(t) + kv_offset;
+        }
+        __syncthreads();
         // Each warp computes one column of Q K^T at a time.
         for (int i = warp; i < size; i += threads / tile) {
-            const auto* key = keys.row(start + i) + kv_offset;
+            const auto* key = key_rows[i];
             float dot[Rows]{};
             for (std::size_t j = lane; j < dim; j += tile) {
                 const float k = key[j];
@@ -80,8 +88,6 @@ __global__ void flash_attention(const float* packed, Plane keys, Plane values, f
                 if (!lane)
                     scores[r][i] = result * scale;
             }
-            if (!lane)
-                value_rows[i] = values.row(start + i) + kv_offset;
         }
         __syncthreads();
 
