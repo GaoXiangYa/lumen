@@ -45,8 +45,16 @@ __global__ void combine(const float* packed, const float* scores, Plane values, 
     const std::size_t h = blockIdx.x;
     for (std::size_t j = threadIdx.x; j < dim; j += blockDim.x) {
         float sum = 0;
-        for (std::size_t t = 0; t < length; ++t)
-            sum += scores[h * length + t] * values.row(t)[(h / group) * dim + j];
+        // Resolve the page address once, then walk rows in causal order.
+        // Preserve the serial accumulation order of the contiguous reference.
+        for (std::size_t start = 0, page = 0; start < length; start += values.tokens, ++page) {
+            const auto* base =
+                values.pages ? values.pages[page] + values.offset : values.contiguous;
+            const auto count = length - start < values.tokens ? length - start : values.tokens;
+            const auto* feature = base + (h / group) * dim + j;
+            for (std::size_t t = 0; t < count; ++t)
+                sum += scores[h * length + start + t] * feature[t * values.width];
+        }
         out[h * dim + j] = sum * sigmoid(packed[(2 * h + 1) * dim + j]);
     }
 }
