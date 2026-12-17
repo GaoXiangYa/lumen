@@ -1,15 +1,19 @@
 #include <lumen/cpu_model.hpp>
+#include <lumen/engine.hpp>
 #include <lumen/inspect.hpp>
 #ifdef LUMEN_TOKENIZER
 #include <lumen/tokenizer.hpp>
 #endif
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -22,13 +26,17 @@ constexpr std::string_view usage =
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
     "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
 #ifdef LUMEN_TOKENIZER
-    "       lumen trace MODEL.gguf --text TEXT [--literal]\n"
+    "       lumen trace MODEL.gguf --text TEXT [--literal] [--layers N]\n"
+    "       lumen generate MODEL.gguf --prompt TEXT [options]\n"
     "       lumen tokenize MODEL.gguf --text TEXT [--literal]\n"
     "       lumen detokenize MODEL.gguf --ids ID,ID,...\n"
 #endif
-    "       lumen trace MODEL.gguf --ids ID,ID,...\n"
+    "       lumen trace MODEL.gguf --ids ID,ID,... [--layers N]\n"
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
-    "       lumen project MODEL.gguf --hidden X,X,...\n";
+    "       lumen project MODEL.gguf --hidden X,X,...\n"
+    "       lumen generate MODEL.gguf --ids ID,ID,... [options]\n"
+    "  Generation: [--device cpu] [--greedy] [--max-new-tokens N] [--context N] [--show-top K]\n"
+    "  Defaults: CPU greedy, 32 new tokens, model context. --show-top prints scores to stderr.\n";
 
 struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -60,14 +68,22 @@ template <class T> auto parse_list(Args args, std::string_view flag) -> std::vec
     }
 }
 
-template <class T> void print_row(std::span<const T> values) {
+template <class T> void print_row(std::span<const T> values, std::ostream& out = std::cout) {
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (i != 0) {
-            std::cout << ',';
+            out << ',';
         }
-        std::cout << values[i];
+        out << values[i];
     }
-    std::cout << '\n';
+    out << '\n';
+}
+
+auto positive_number(std::string_view text, const char* message) -> std::uint32_t {
+    const auto value = parse_number<std::uint32_t>(text, message);
+    if (!value) {
+        throw UsageError(message);
+    }
+    return value;
 }
 
 auto inspect_options(Args args) -> lumen::InspectOptions {
@@ -78,10 +94,7 @@ auto inspect_options(Args args) -> lumen::InspectOptions {
             options.list_tensors = true;
         } else if (flag == "--context" && i + 1 < args.size() && !options.context) {
             constexpr auto message = "--context requires a positive integer";
-            options.context = parse_number<std::uint32_t>(args[++i], message);
-            if (*options.context == 0) {
-                throw UsageError(message);
-            }
+            options.context = positive_number(args[++i], message);
         } else {
             throw UsageError("Invalid argument: " + std::string{flag});
         }
@@ -101,6 +114,11 @@ auto tokenize(const char* path, Args args) -> std::vector<lumen::TokenId> {
 #endif
 
 void trace(const char* path, Args args) {
+    std::size_t layers = 4;
+    if (args.size() >= 4 && args[args.size() - 2] == std::string_view{"--layers"}) {
+        layers = positive_number(args.back(), "--layers requires a positive integer");
+        args = args.first(args.size() - 2);
+    }
     std::vector<lumen::TokenId> ids;
 #ifdef LUMEN_TOKENIZER
     if (!args.empty() && args.front() == std::string_view{"--text"}) {
@@ -114,7 +132,7 @@ void trace(const char* path, Args args) {
         throw UsageError("trace needs at least one token");
     }
 
-    auto sequence = lumen::CpuModel{path}.start_sequence();
+    auto sequence = lumen::CpuModel{path}.start_sequence(layers);
     for (const auto id : ids) {
         sequence.step(id);
         std::cout << "position=" << sequence.position() - 1 << " token=" << id << '\n';
@@ -138,6 +156,99 @@ void trace(const char* path, Args args) {
     }
 }
 
+void print_top(std::size_t position, std::span<const float> scores, std::size_t count) {
+    count = std::min(count, scores.size());
+    std::vector<lumen::TokenId> ids(scores.size());
+    std::iota(ids.begin(), ids.end(), 0U);
+    std::partial_sort(
+        ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(count), ids.end(),
+        [&](auto a, auto b) { return scores[a] == scores[b] ? a < b : scores[a] > scores[b]; });
+    std::cerr << std::setprecision(std::numeric_limits<float>::max_digits10)
+              << "position=" << position << " top:";
+    for (const auto id : std::span{ids}.first(count)) {
+        std::cerr << ' ' << id << '=' << scores[id];
+    }
+    std::cerr << '\n';
+}
+
+void generate(const char* path, Args args) {
+    lumen::GenerationOptions options;
+    std::vector<lumen::TokenId> ids;
+#ifdef LUMEN_TOKENIZER
+    std::optional<std::string_view> prompt;
+    std::optional<lumen::Tokenizer> tokenizer;
+#endif
+    bool has_input = false, device = false, greedy = false, has_limit = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view flag = args[i];
+        if (flag == "--greedy" && !greedy) {
+            greedy = true;
+            continue;
+        }
+        if (i + 1 == args.size()) {
+            throw UsageError("missing value or invalid flag: " + std::string{flag});
+        }
+        const std::string_view value = args[++i];
+        if (flag == "--ids" && !has_input) {
+            ids = parse_list<lumen::TokenId>(args.subspan(i - 1, 2), "--ids");
+            has_input = true;
+#ifdef LUMEN_TOKENIZER
+        } else if (flag == "--prompt" && !has_input) {
+            prompt = value;
+            has_input = true;
+#endif
+        } else if (flag == "--device" && !device) {
+            if (value != "cpu") {
+                throw UsageError("only --device cpu is supported");
+            }
+            device = true;
+        } else if (flag == "--max-new-tokens" && !has_limit) {
+            options.max_new_tokens = parse_number<std::uint32_t>(
+                value, "--max-new-tokens requires a nonnegative integer");
+            has_limit = true;
+        } else if (flag == "--context" && !options.context) {
+            options.context = positive_number(value, "--context requires a positive integer");
+        } else if (flag == "--show-top" && !options.on_logits) {
+            const auto count = positive_number(value, "--show-top requires a positive integer");
+            options.on_logits = [count](auto position, auto scores) {
+                print_top(position, scores, count);
+            };
+        } else {
+            throw UsageError("invalid or conflicting generate option: " + std::string{flag});
+        }
+    }
+#ifdef LUMEN_TOKENIZER
+    if (prompt) {
+        tokenizer.emplace(path);
+        ids = tokenizer->encode(*prompt);
+    }
+#endif
+    if (ids.empty()) {
+        throw UsageError("generate needs at least one prompt token");
+    }
+    if (options.on_logits) {
+        std::cerr << "prompt=";
+        print_row<lumen::TokenId>(ids, std::cerr);
+    }
+    const auto result = lumen::Engine{path}.generate(ids, options);
+    if (options.on_logits) {
+        using enum lumen::StopReason;
+        const auto reason = result.stop_reason;
+        std::cerr << "stop="
+                  << (reason == eos       ? "eos"
+                      : reason == context ? "context"
+                                          : "max_new_tokens")
+                  << " position=" << result.position << '\n';
+    }
+#ifdef LUMEN_TOKENIZER
+    if (tokenizer) {
+        std::cout << tokenizer->decode(result.tokens);
+        return;
+    }
+#endif
+    print_row<lumen::TokenId>(result.tokens);
+}
+
 void run(std::string_view command, const char* path, Args args) {
     std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
     if (command == "inspect") {
@@ -151,6 +262,8 @@ void run(std::string_view command, const char* path, Args args) {
 #endif
     } else if (command == "trace") {
         trace(path, args);
+    } else if (command == "generate") {
+        generate(path, args);
     } else if (command == "embed") {
         const auto ids = parse_list<lumen::TokenId>(args, "--ids");
         lumen::CpuModel model{path};

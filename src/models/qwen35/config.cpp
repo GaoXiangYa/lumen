@@ -10,12 +10,13 @@
 namespace lumen::qwen35 {
 namespace {
 
-auto read_layers(const ggufpp::Document& doc, std::uint32_t count) -> std::vector<LayerKind> {
+auto read_layers(const ggufpp::Document& doc, std::uint32_t count,
+                 std::uint32_t mtp) -> std::vector<LayerKind> {
     constexpr auto key = "qwen35.attention.recurrent_layers";
     std::vector<LayerKind> layers(count, LayerKind::delta_net);
     if (doc.find_metadata(key)) {
         const auto* flags = metadata<ggufpp::MetadataArray>(doc, key).get_if<bool>();
-        if (!flags || flags->size() != count) {
+        if (!flags || flags->size() != count + mtp) {
             throw std::runtime_error(
                 "qwen35.attention.recurrent_layers: expected one bool per layer");
         }
@@ -52,11 +53,6 @@ auto read_config(const ggufpp::Document& doc) -> ModelConfig {
     if (doc.find_metadata("split.count") && metadata<std::uint16_t>(doc, "split.count") != 1) {
         throw std::runtime_error("split GGUF is unsupported; provide a single GGUF file");
     }
-    if (doc.find_metadata("qwen35.nextn_predict_layers") &&
-        metadata<std::uint32_t>(doc, "qwen35.nextn_predict_layers") != 0) {
-        throw std::runtime_error("MTP layers are unsupported; expected a text backbone");
-    }
-
     // Bound dimensions by the largest supported dense model before doing shape arithmetic.
     const auto dimension = [&](std::string_view name, std::uint32_t maximum) {
         const auto key = "qwen35." + std::string{name};
@@ -74,7 +70,18 @@ auto read_config(const ggufpp::Document& doc) -> ModelConfig {
         }
         return value;
     };
-    const auto blocks = dimension("block_count", 32);
+    // Newer files count a trailing MTP block in block_count. Ordinary decoding
+    // ends before it, including when interpreting explicit recurrent-layer flags.
+    constexpr auto mtp_key = "qwen35.nextn_predict_layers";
+    const auto mtp = doc.find_metadata(mtp_key) ? metadata<std::uint32_t>(doc, mtp_key) : 0U;
+    if (mtp > 1) {
+        throw std::runtime_error("qwen35.nextn_predict_layers: expected 0 or 1");
+    }
+    const auto blocks = dimension("block_count", 32 + mtp);
+    if (mtp && (blocks <= mtp || !doc.find_tensor("blk." + std::to_string(blocks - mtp) +
+                                                  ".nextn.eh_proj.weight"))) {
+        throw std::runtime_error("qwen35.nextn_predict_layers: expected a trailing MTP block");
+    }
     const auto& tokens = metadata<ggufpp::MetadataArray>(doc, "tokenizer.ggml.tokens");
     if (tokens.element_type() != ggufpp::value_type::string || tokens.size() == 0) {
         throw std::runtime_error("tokenizer.ggml.tokens: expected a nonempty string array");
@@ -95,7 +102,8 @@ auto read_config(const ggufpp::Document& doc) -> ModelConfig {
         .value_heads = dimension("ssm.time_step_rank", 32),
         .state_dim = dimension("ssm.state_size", 128),
         .conv_kernel = dimension("ssm.conv_kernel", 4),
-        .layers = read_layers(doc, blocks),
+        .mtp_layers = mtp,
+        .layers = read_layers(doc, blocks - mtp, mtp),
     };
     if (dimension("attention.value_length", 256) != config.head_dim ||
         config.query_heads % config.kv_heads != 0) {

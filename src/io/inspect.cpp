@@ -34,7 +34,7 @@ void print_directory(const ggufpp::Document& doc, bool list_tensors, std::ostrea
     for (const auto& [type, count] : counts) {
         out << "  " << ggufpp::layout_of(type)->name << ": " << count;
         if (type != ggufpp::tensor_type::bf16 && type != ggufpp::tensor_type::f32) {
-            out << " (inspection only, outside M1 BF16/F32 scope)";
+            out << " (inspection only, CPU requires BF16/F32)";
         }
         out << '\n';
     }
@@ -66,8 +66,11 @@ void inspect(const std::filesystem::path& path, const InspectOptions& options, s
         }
     }
     out << "Layers: " << config.layers.size() << " (" << config.layers.size() - full
-        << " DeltaNet, " << full << " full attention)\n"
-        << "Hidden: " << config.hidden << " | FFN: " << config.intermediate
+        << " DeltaNet, " << full << " full attention)\n";
+    if (config.mtp_layers) {
+        out << "Skipped MTP blocks: " << config.mtp_layers << '\n';
+    }
+    out << "Hidden: " << config.hidden << " | FFN: " << config.intermediate
         << " | vocabulary: " << config.vocab << " | max context: " << config.max_context << '\n'
         << "Full attention: Q/KV heads " << config.query_heads << '/' << config.kv_heads
         << " | head dim " << config.head_dim << " | RoPE dim " << config.rotary_dim << '\n'

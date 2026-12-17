@@ -3,6 +3,8 @@
 #include "sample_file.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <stdexcept>
 
 namespace lumen::test {
@@ -80,6 +82,54 @@ TEST(CpuSequence, RejectsBadInputsWithoutAdvancing) {
     EXPECT_THROW(sequence.step(1), std::length_error);
     EXPECT_EQ(sequence.position(), 16U);
     EXPECT_EQ(sequence.layer(3).keys.size(), 32U);
+}
+
+TEST(CpuSequence, FullAndPartialSequencesKeepTheirOwnDepthAndState) {
+    const SampleFile sample{Sample::deep_decoder};
+    CpuModel model{sample.path()};
+    EXPECT_THROW((void)model.start_sequence(0), std::invalid_argument);
+    auto prefix = model.start_sequence(4);
+    prefix.step(0);
+    auto full = model.start_sequence();
+    auto later = model.start_sequence(4);
+    ASSERT_EQ(full.layer_count(), 8U);
+    ASSERT_EQ(prefix.layer_count(), 4U);
+    ASSERT_EQ(later.layer_count(), 4U);
+    EXPECT_THROW((void)full.logits(), std::logic_error);
+    EXPECT_THROW((void)prefix.logits(), std::logic_error);
+    full.step(0);
+    later.step(0);
+    for (auto* sequence : {&full, &prefix, &later}) {
+        sequence->step(2);
+    }
+    for (std::size_t i = 0; i < prefix.layer_count(); ++i) {
+        expect_same_layer(full.layer(i), prefix.layer(i));
+        expect_same_layer(full.layer(i), later.layer(i));
+    }
+    EXPECT_EQ(full.layer(7).keys.size(), 4U);
+    EXPECT_FALSE(std::ranges::equal(full.layer(7).hidden, full.layer(3).hidden));
+    const auto scores = full.logits();
+    full.reset();
+    EXPECT_THROW((void)full.logits(), std::logic_error);
+    full.step(0);
+    full.step(2);
+    EXPECT_EQ(full.logits(), scores);
+}
+
+TEST(CpuSequence, FinalNormAndTiedHeadLeaveTheResidualStreamIntact) {
+    const SampleFile sample{Sample::numeric};
+    auto sequence = CpuModel{sample.path()}.start_sequence();
+    sequence.step(0);
+    // Identity decoder, residual [1,-2,0.5,0], scaled numerator [0.125,7,1,0].
+    const auto rms = std::sqrt(5.25F / 4.F + 1e-6F);
+    const auto scores = sequence.logits();
+    ASSERT_EQ(scores.size(), 3U);
+    EXPECT_NEAR(scores[0], -13.375F / rms, 2e-6F);
+    EXPECT_NEAR(scores[1], 7.F / rms, 2e-6F);
+    EXPECT_NEAR(scores[2], 1.875F / rms, 2e-6F);
+    EXPECT_EQ(sequence.logits(), scores);
+    EXPECT_EQ(sequence.position(), 1U);
+    EXPECT_TRUE(std::ranges::equal(sequence.layer(1).hidden, std::array{1.F, -2.F, 0.5F, 0.F}));
 }
 } // namespace
 } // namespace lumen::test

@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -23,6 +24,8 @@ class CpuModel {
 
     [[nodiscard]] auto hidden_size() const -> std::size_t;
     [[nodiscard]] auto vocab_size() const -> std::size_t;
+    [[nodiscard]] auto max_context() const -> std::size_t;
+    [[nodiscard]] auto eos_id() const -> std::optional<TokenId>;
 
     // Row-major [ids.size(), hidden_size()]. No tokenizer or chat template involved.
     [[nodiscard]] auto embed(std::span<const TokenId> ids) -> std::vector<float>;
@@ -30,8 +33,8 @@ class CpuModel {
     // One already-normalized hidden vector -> raw logits, without softmax or sampling.
     [[nodiscard]] auto project(std::span<const float> hidden) -> std::vector<float>;
 
-    // M2 runs the first four decoder layers, or all layers of a smaller test model.
-    [[nodiscard]] auto start_sequence() -> CpuSequence;
+    // Run the full backbone by default. Pass a positive limit for a partial trace.
+    [[nodiscard]] auto start_sequence(std::optional<std::size_t> layer_limit = {}) -> CpuSequence;
 
   private:
     friend class CpuSequence;
@@ -56,6 +59,9 @@ class CpuSequence {
     auto operator=(const CpuSequence&) -> CpuSequence& = delete;
 
     void step(TokenId id);
+    // Project the latest position on demand, without changing the residual stream
+    // or caches. Requires a full sequence and at least one successful step.
+    [[nodiscard]] auto logits() const -> std::vector<float>;
     void reset() noexcept;
     [[nodiscard]] auto position() const -> std::size_t;
     [[nodiscard]] auto layer_count() const -> std::size_t;
@@ -63,7 +69,7 @@ class CpuSequence {
 
   private:
     friend class CpuModel;
-    explicit CpuSequence(std::shared_ptr<CpuModel::Impl> model);
+    CpuSequence(std::shared_ptr<CpuModel::Impl> model, std::size_t count);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -2,13 +2,13 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已完成 M2。** Lumen 可以在 CPU 上逐个 token 执行 Qwen3.5 Dense 的前四个解码层，观察每层的隐藏向量、卷积历史、递推矩阵和 KV 缓存。当前使用 BF16/F32 GGUF 权重和 FP32 计算。全模型前向和文本生成安排在 M3。
+**M3 已完成。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入文本或 token ID，逐步查看候选分数并贪心续写。当前读取 BF16/F32 GGUF 权重，使用 FP32 计算。支持单请求，保留前四层跟踪实验。
 
 ## 构建与试用
 
-需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。M2 无需 CUDA、Rust 或 Python。
+需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。CPU 推理无需 CUDA、Rust、Python 或 llama.cpp。
 
-默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。若只需要检查文件、按 ID 提取嵌入、跟踪解码层和执行投影，追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖。
+默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。配置时追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖，仍可检查文件、按 ID 提取嵌入、跟踪解码层、执行投影和按 ID 生成。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -17,6 +17,11 @@ ctest --test-dir build --output-on-failure
 
 # 使用 CLI 集成测试生成的两层微型模型，权重全为零，仅用于验证目录和预算
 ./build/lumen inspect build/tests/tiny.gguf --context 4 --tensors
+
+# 另一个微型模型同时包含词表和权重。输入 a，生成 b、c，随后遇到 EOS
+./build/lumen generate build/tests/generation.gguf --prompt a --show-top 2
+# 同一个例子可在无 ICU 的构建中运行，输出 65,66
+./build/lumen generate build/tests/generation.gguf --ids 64
 ```
 
 离线构建时，在 CMake 配置命令后追加 `-DFETCHCONTENT_SOURCE_DIR_GGUFPP=/absolute/path/to/ggufpp`。使用 GCC 或 Clang 时可追加 `-DLUMEN_SANITIZERS=ON` 启用 ASan 和 UBSan。
@@ -26,7 +31,7 @@ ctest --test-dir build --output-on-failure
 ./build/lumen inspect model.gguf --context 8192 --tensors
 ```
 
-`--context` 默认取 4096 和模型上下文上限中的较小值。`--tensors` 按 GGUF 原始维度顺序列出名称、形状、编码、字节数和文件绝对偏移。退出码 0 表示所需张量的目录检查通过，1 表示文件或模型检查失败，2 表示命令行参数有误。可以检查量化张量的布局，不能据此判断权重数值正确或模型可执行。
+`inspect --context` 默认取 4096 和模型上下文上限中的较小值。`--tensors` 按 GGUF 原始维度顺序列出名称、形状、编码、字节数和文件绝对偏移。退出码 0 表示所需张量的目录检查通过，1 表示文件或模型检查失败，2 表示命令行参数有误。可以检查量化张量的布局，不能据此判断权重数值正确或模型可执行。
 
 ### M0 样本验证
 
@@ -100,7 +105,7 @@ C++ 入口为 [Tokenizer](include/lumen/tokenizer.hpp) 和 [CpuModel](include/lu
 
 ```cpp
 lumen::CpuModel model{"Qwen3.5-0.8B-BF16.gguf"};
-auto sequence = model.start_sequence();
+auto sequence = model.start_sequence(4);
 sequence.step(109266);
 const auto first = sequence.layer(0);
 const auto fourth = sequence.layer(3);
@@ -108,13 +113,48 @@ std::cout << first.recurrent.size() << " " << fourth.keys.size() << '\n';
 sequence.reset();
 ```
 
-首次调用 `start_sequence()` 时加载前四层权重。多个序列共享权重和文件流，需串行调用，缓存与位置分别维护。`layer()` 返回只读视图，下一次 `step()` 或 `reset()` 会使旧视图失效。若要跨步比较，请先复制数据。重置保留模型权重并清空本序列状态。
+`start_sequence(4)` 最多加载前四层。`start_sequence()` 默认加载全部文本主干。CLI 的 `trace` 保持默认四层，可以在末尾加 `--layers 24` 查看 0.8B 全部层。多个序列共享权重和文件流，需串行调用，缓存与位置分别维护。`layer()` 返回只读视图，下一次 `step()` 或 `reset()` 会使旧视图失效。若要跨步比较，请先复制数据。重置保留模型权重并清空本序列状态。
 
 建议从 [DecoderLayer::forward](src/models/qwen35/decoder.cpp) 阅读两次残差相加，再分别跟进 [Gated DeltaNet](src/models/qwen35/delta_net.cpp)、[全注意力](src/models/qwen35/full_attention.cpp) 和 [CPU 基础算子](src/backends/cpu/ops.cpp)。
 
-### M1 和 M2 对照测试
+### M3 实验：从提示词到续写
 
-可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 使用上表指定版本的 0.8B BF16 文件。测试不会自动下载模型。
+使用完整的 Qwen3.5-0.8B BF16 文件。输入直接按普通续写处理，沿用分词器的特殊标记识别规则，不拼接聊天模板。
+
+```sh
+model=Qwen3.5-0.8B-BF16.gguf
+./build/lumen generate "$model" --device cpu --prompt "春天的第一场雨" --max-new-tokens 11 --greedy
+# ，总是来得那么突然，就像一场突如其来的风暴。
+./build/lumen generate "$model" --ids 114033,134780,96948 --max-new-tokens 3 --show-top 5
+# 3709,100590,102612
+```
+
+- `--prompt` 和 `--ids` 二选一。标准输出仅包含续写的字节或逗号分隔的 ID。文本不追加换行。`--show-top K` 将输入 ID、每步分数最高的 K 个候选和停止原因写到标准错误，不改变采样。
+- 默认使用 CPU 贪心生成，分数相同取较小的 ID。遇到 GGUF 声明的 EOS 时停止并省略 EOS。默认最多生成 32 个 token，`--max-new-tokens 0` 返回空结果。
+- `generate --context N` 限制提示词与续写的总 token 数，默认取模型上下文上限，缓存按需增长。空提示词、超长提示词和越界 ID 会报错。提示词正好占满上下文时返回空结果。生成长度和上下文同时到达上限时报告 `max_new_tokens`。
+- 例如上述第二条命令完成了 5 次前向，3 个提示词 token 加上前 2 个新 token。最后一个新 token 无需再写入缓存。若一开始就没有生成额度，前向次数为 0。
+
+[Engine](include/lumen/engine.hpp) 为每次请求创建独立序列，串行请求可复用同一份权重。以下代码只需要 ID 接口。
+
+```cpp
+#include <lumen/engine.hpp>
+#include <array>
+
+int main() {
+    lumen::Engine engine{"Qwen3.5-0.8B-BF16.gguf"};
+    const std::array<lumen::TokenId, 3> prompt{114033, 134780, 96948};
+    lumen::GenerationOptions options;
+    options.max_new_tokens = 3;
+    const auto result = engine.generate(prompt, options);
+    return result.tokens.size() == 3 ? 0 : 1;
+}
+```
+
+从 [Engine::generate](src/runtime/engine.cpp) 可跟到 [CpuSequence::logits](src/models/qwen35/cpu_model.cpp)。`step()` 更新各层状态，`logits()` 复制最后一层残差向量，执行最终 RMSNorm 和输出投影。空序列和只执行部分层的序列不能取 logits。`GenerationOptions::on_logits` 可以读取每次选择前的完整词表分数，视图仅在回调期间有效。
+
+### M1 至 M3 对照测试
+
+可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 需要完整的 0.8B BF16 权重。测试不会自动下载模型。
 
 ```sh
 cmake -S . -B build-reference -DCMAKE_BUILD_TYPE=Release \
@@ -128,9 +168,16 @@ ctest --test-dir build-reference -L reference --output-on-failure
 - M2 使用相同版本 GGUF 的前四层全部 53 个张量和四行输入嵌入，独立用 NumPy FP64 按整段输入计算参考值。开发时逐元素比较 4 个位置的 16 份隐藏向量及其缓存，隐藏向量最大绝对误差为 `4.90e-6` 以内，缓存最大绝对误差为 `2.36e-5` 以内。该对照仅覆盖 0.8B 的前四层。
 - 仓库中的 `FourTokenDecoderTraceAndReset` 回归测试保存每个位置、每层的输出首元素、输出与缓存的范数，并校验重置后所有隐藏向量能逐元素复现。默认单元测试另外覆盖合并和拆分的投影权重、不同 K/V 头数以及请求隔离。
 
+M3 验收使用的 GGUF 的 SHA-256 为 `0725dd436546a8e3cefd6b1841e13262c5ee32c98ec30747e98e508fca6a5565`，共 335 个张量，其中 195 个 BF16、140 个 F32。该文件的 `block_count=25` 包含末尾一个 MTP 模块。Lumen 核对 `nextn_predict_layers=1` 和最后一块的 `nextn.eh_proj.weight`，跳过该模块，只执行 24 层主干。M0 表中 320 个张量的旧版文件没有这个附加模块。
+
+使用 [llama.cpp 781dbc5ac](https://github.com/ggml-org/llama.cpp/commit/781dbc5ac98921dbdb5e5b2ec5b7a50960e937d4) 离线生成参考值。CPU 4 线程，FP32 KV，上下文 512，关闭 Flash Attention，逐个输入 ID。提示词为 `114033,134780,96948`，随后两端都输入参考端贪心选出的 ID。
+
+- 开发时比较了 34 个位置上各 248,320 个 logits。最大绝对误差约为 0.0696，每个位置的 Top-5 集合相同，独立生成的 32 个新 token 逐项一致。这组结论仅适用于上述样本与输入。
+- `FullDecoderOnFixedGreedyHistory` 保留前 5 次生成决策的对照数据。每步校验贪心 ID、Top-5 集合，以及这 5 个 ID、ID 0 和 EOS 的原始分数，抽样分数的绝对容差为 0.05。
+
 ## 第一个可用版本
 
-**v0.1 的目标是在 CPU 上，用一个 Qwen3.5-0.8B GGUF 文件完成单请求、纯文本、贪心生成。** 读者可以查看输入 token、逐层张量形状、状态占用和下一 token 的候选分数。保留这条参考路径，后续 CUDA、量化和批处理都用它做对照。
+**v0.1 在 CPU 上用一个 Qwen3.5-0.8B GGUF 文件完成单请求、纯文本、贪心生成。** 读者可以查看输入 token、逐层张量形状、状态占用和下一 token 的候选分数。保留这条参考路径，后续 CUDA、量化和批处理都用它做对照。
 
 | 范围 | 设计选择 |
 | --- | --- |
@@ -140,7 +187,7 @@ ctest --test-dir build-reference -L reference --output-on-failure
 | 使用方式 | 先提供离线 CLI 和小型 C++ API。先接收原始文本或 token ID，再增加聊天模板、流式输出和批量请求 |
 | 工程 | C++20、CMake、GoogleTest、CTest。CUDA 可选，CPU 构建无需 CUDA Toolkit。推理运行时不依赖 Python、PyTorch 或 llama.cpp |
 
-以下命令用于定义后续阶段的验收场景，暂未实现。
+CPU 命令已可用，第二条 CUDA 命令是 M4 的验收目标。
 
 ```sh
 lumen generate model.gguf --device cpu --prompt "春天的第一场雨" --max-new-tokens 32 --greedy
@@ -177,7 +224,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | 递推矩阵 | 18 层 × 16 个 V 头 × 128 × 128 × 4 字节 | 18 MiB |
 | 卷积历史 | 18 层 × 3 步 × 6144 通道 × 4 字节 | 约 1.27 MiB |
 
-因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。CPU 参考版若用 FP32 KV，KV 部分翻倍。运行时按用户指定的上下文预算分配，避免直接按模型最大长度预留。首轮 CUDA 实验建议在本机 8 GiB RTX 3060 Ti 上用 0.8B、单请求、4096 个位置验证估算与实测差异。
+因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。CPU 参考版使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配还受容器容量影响。首轮 CUDA 实验建议在本机 8 GiB RTX 3060 Ti 上用 0.8B、单请求、4096 个位置验证估算与实测差异。
 
 ## 模块与所有权
 
@@ -191,7 +238,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | `src/core/` | `Buffer` 拥有内存，`TensorView` 借用数据并记录形状、布局、类型和设备。只实现模型用到的操作 |
 | `src/models/qwen35/` | 将 GGUF 映射为 `ModelConfig` 和只读 `Weights`，用普通 C++ 函数表达解码层和前向流程 |
 | `src/backends/cpu/`、`src/backends/cuda/` | 共享算子语义和形状约定。CPU 保留朴素参考实现，CUDA 用 cuBLAS 做矩阵乘，自写关键教学算子 |
-| `src/runtime/` | `Engine` 持有模型与执行资源，`SequenceState` 独占位置、KV、卷积和递推状态。工作区按执行批次复用 |
+| `src/runtime/` | `Engine` 持有模型，`CpuSequence` 独占位置、KV、卷积和递推状态，后续按执行批次复用工作区 |
 | `tests/`、`examples/`、`bench/` | 小张量单测、真实模型对照、逐层跟踪示例和分阶段性能测量 |
 
 遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)。文件、内存、CUDA stream 和 cuBLAS handle 用 RAII 管理，优先值语义和独占所有权。主机连续区间用 `std::span`，设备视图禁止主机解引用。显式传递请求状态，避免全局可变上下文。每个算子写明维度顺序、累加精度、是否允许原地修改。错误应给出层号、张量名、预期值和实际值。
@@ -232,7 +279,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M0 · 查看模型（已完成） | CMake、CPU 构建、CTest、ggufpp 接入、`inspect` | 复现样本目录与状态预算。错误架构、缺失权重、错误维度有明确诊断 |
 | M1 · 文本与权重（已完成） | `tokenize`、token ID 入口、BF16/F32 加载、嵌入与输出投影 | 中英文、空白、数字、emoji、特殊 token 的 ID 与参考实现逐项一致。抽查嵌入和投影数值 |
 | M2 · 前四层（已完成） | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
-| M3 · v0.1 | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
+| M3 · v0.1（已完成） | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先支持 F16 和 Q8_0，再按真实 Q4_K_M 文件补齐 Q4_K、Q5_K、Q6_K 等混合编码，逐步验证到 9B | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。9B 在容量足够的 CPU 或单卡环境验收 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |
@@ -250,7 +297,7 @@ ctest --test-dir build -L cli --output-on-failure
 ```
 
 - **默认测试**用手算的小张量和最小 GGUF 样本，覆盖数值、边界与错误路径。CPU 开启编译器警告、clang-tidy、ASan 和 UBSan 检查。
-- **后续全模型测试**固定 GGUF 哈希、参考实现版本、输入 ID 和解码参数。计划用 llama.cpp 离线导出对照数据。逐步喂给两端相同的历史 token，记录首个偏差的层和位置。按算子与精度设绝对、相对容差，另外报告 top-k 和贪心结果。
+- **全模型测试**固定 GGUF 哈希、参考实现版本、输入 ID 和解码参数。使用 llama.cpp 离线导出对照数据。逐步喂给两端相同的历史 token，记录首个偏差的层和位置。按算子与精度设绝对、相对容差，另外报告 top-k 和贪心结果。
 - **性能测试**固定硬件、精度、提示词长度和生成长度，预热后分别记录加载耗时、首 token 延迟、prefill 与 decode 的 tokens/s、峰值内存和显存。GPU 计时明确同步边界。
 
 ### 从参考项目借鉴什么

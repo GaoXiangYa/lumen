@@ -54,6 +54,15 @@ TEST(ModelConfig, RejectsZeroInterval) {
     EXPECT_THROW((void)read_config(document(Sample::zero_interval)), std::runtime_error);
 }
 
+TEST(ModelConfig, ExcludesOnlyAnIdentifiedMtpBlockFromTheBackbone) {
+    const auto config = read_config(document(Sample::deep_decoder));
+    EXPECT_EQ(config.mtp_layers, 1U);
+    ASSERT_EQ(config.layers.size(), 8U);
+    EXPECT_EQ(config.layers.back(), LayerKind::full_attention);
+    EXPECT_EQ(estimate_state(config, 1).kv_per_token, 16U);
+    EXPECT_THROW((void)read_config(document(Sample::bad_mtp)), std::runtime_error);
+}
+
 TEST(StateBudget, OnlyKvGrowsWithContext) {
     const auto config = read_config(document());
     const auto first = estimate_state(config, 1);

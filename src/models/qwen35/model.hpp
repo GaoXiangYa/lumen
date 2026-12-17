@@ -26,6 +26,7 @@ struct ModelConfig {
     std::uint32_t value_heads;
     std::uint32_t state_dim;
     std::uint32_t conv_kernel;
+    std::uint32_t mtp_layers; // Trailing prediction blocks excluded from the text backbone.
     std::vector<LayerKind> layers;
 
     [[nodiscard]] auto value_width() const -> std::uint64_t {

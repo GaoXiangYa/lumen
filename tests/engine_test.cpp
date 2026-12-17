@@ -1,0 +1,107 @@
+#include <lumen/engine.hpp>
+
+#include "sample_file.hpp"
+
+#include <array>
+#include <limits>
+#include <stdexcept>
+
+namespace lumen::test {
+namespace {
+TEST(GreedySample, ChoosesFirstMaximumAndRejectsInvalidScores) {
+    EXPECT_EQ(greedy_sample(std::array{-5.F, -1.F, -1.F, -3.F}), 1U);
+    EXPECT_THROW((void)greedy_sample({}), std::invalid_argument);
+    for (float x :
+         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        EXPECT_THROW((void)greedy_sample(std::array{1.F, x}), std::runtime_error);
+    }
+}
+
+TEST(Engine, ProjectsOnlyLastPromptPositionAndStopsBeforeFeedingBackEos) {
+    const SampleFile file{Sample::generation};
+    Engine engine{file.path()};
+    GenerationOptions options;
+    std::vector<std::size_t> positions;
+    std::vector<TokenId> choices;
+    options.on_logits = [&](auto position, auto scores) {
+        positions.push_back(position);
+        choices.push_back(greedy_sample(scores));
+    };
+    const auto result = engine.generate(std::array<TokenId, 2>{66, 64}, options);
+    EXPECT_EQ(result.tokens, (std::vector<TokenId>{65, 66}));
+    EXPECT_EQ(result.stop_reason, StopReason::eos);
+    EXPECT_EQ(result.position, 4U);
+    EXPECT_EQ(positions, (std::vector<std::size_t>{2, 3, 4}));
+    EXPECT_EQ(choices, (std::vector<TokenId>{65, 66, 261}));
+    const auto first_eos = engine.generate(std::array<TokenId, 1>{66});
+    EXPECT_TRUE(first_eos.tokens.empty());
+    EXPECT_EQ(first_eos.stop_reason, StopReason::eos);
+    EXPECT_EQ(first_eos.position, 1U);
+}
+
+TEST(Engine, HonorsLengthAndContextWithoutAnExtraStep) {
+    const SampleFile file{Sample::numeric};
+    Engine engine{file.path()};
+    const std::array<TokenId, 2> prompt{1, 0};
+    GenerationOptions options;
+    options.max_new_tokens = 1;
+    auto result = engine.generate(prompt, options);
+    EXPECT_EQ(result.tokens, (std::vector<TokenId>{1}));
+    EXPECT_EQ(result.position, 2U);
+    EXPECT_EQ(result.stop_reason, StopReason::max_new_tokens);
+
+    options.max_new_tokens = std::numeric_limits<std::size_t>::max();
+    options.context = 5;
+    result = engine.generate(prompt, options);
+    EXPECT_EQ(result.tokens, (std::vector<TokenId>{1, 0, 1}));
+    EXPECT_EQ(result.position, 4U);
+    EXPECT_EQ(result.stop_reason, StopReason::context);
+
+    options.context = prompt.size();
+    result = engine.generate(prompt, options);
+    EXPECT_TRUE(result.tokens.empty());
+    EXPECT_EQ(result.stop_reason, StopReason::context);
+    EXPECT_EQ(result.position, 0U);
+    options.context.reset();
+    options.max_new_tokens = 0;
+    result = engine.generate(prompt, options);
+    EXPECT_TRUE(result.tokens.empty());
+    EXPECT_EQ(result.stop_reason, StopReason::max_new_tokens);
+    EXPECT_EQ(result.position, 0U);
+}
+
+TEST(Engine, RejectsInvalidPromptsAndBudgetsBeforePrefill) {
+    const SampleFile file{Sample::numeric};
+    Engine engine{file.path()};
+    const std::array<TokenId, 2> prompt{1, 0};
+    EXPECT_THROW((void)engine.generate({}), std::invalid_argument);
+    EXPECT_THROW((void)engine.generate(std::array<TokenId, 2>{0, 3}), std::out_of_range);
+    GenerationOptions options;
+    options.context = 1;
+    EXPECT_THROW((void)engine.generate(prompt, options), std::length_error);
+    for (const auto context : {0U, 17U}) {
+        options.context = context;
+        EXPECT_THROW((void)engine.generate(prompt, options), std::invalid_argument);
+    }
+}
+
+TEST(Engine, RepeatedRequestsHaveFreshRecurrentStateAndKv) {
+    const SampleFile file{Sample::deep_decoder};
+    Engine engine{file.path()};
+    const std::array<TokenId, 2> prompt{2, 1};
+    GenerationOptions options;
+    options.max_new_tokens = 3;
+    std::vector<float> trace;
+    options.on_logits = [&](auto, auto scores) {
+        trace.insert(trace.end(), scores.begin(), scores.end());
+    };
+    const auto first = engine.generate(prompt, options);
+    const auto reference = trace;
+    ASSERT_EQ(reference.size(), 9U);
+    (void)engine.generate(std::array<TokenId, 1>{0}, options);
+    trace.clear();
+    EXPECT_EQ(engine.generate(prompt, options).tokens, first.tokens);
+    EXPECT_EQ(trace, reference);
+}
+} // namespace
+} // namespace lumen::test

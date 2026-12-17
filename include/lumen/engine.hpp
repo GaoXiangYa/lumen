@@ -1,0 +1,41 @@
+#pragma once
+
+#include "cpu_model.hpp"
+
+#include <functional>
+
+namespace lumen {
+
+enum class StopReason { eos, max_new_tokens, context };
+
+struct GenerationOptions {
+    std::size_t max_new_tokens = 32;
+    // Prompt plus generated IDs. Defaults to the model's context limit.
+    std::optional<std::size_t> context;
+    // Called once per sampling decision (including EOS). The scores are
+    // borrowed for the duration of the call. Position counts completed steps.
+    std::function<void(std::size_t position, std::span<const float> logits)> on_logits;
+};
+
+struct GenerationResult {
+    std::vector<TokenId> tokens; // Continuation only, excluding EOS.
+    StopReason stop_reason;
+    std::size_t position;
+};
+
+// Scores must be finite. Equal maxima prefer the lowest token ID.
+[[nodiscard]] auto greedy_sample(std::span<const float> logits) -> TokenId;
+
+// One fresh sequence per request. Calls share model weights and must be serial.
+class Engine {
+  public:
+    explicit Engine(const std::filesystem::path& path) : model_{path} {}
+
+    [[nodiscard]] auto generate(std::span<const TokenId> prompt,
+                                const GenerationOptions& options = {}) -> GenerationResult;
+
+  private:
+    CpuModel model_;
+};
+
+} // namespace lumen

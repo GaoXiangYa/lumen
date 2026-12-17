@@ -9,6 +9,7 @@ add_executable(lumen_tests
     weight_reader_test.cpp
     cpu_model_test.cpp
     cpu_sequence_test.cpp
+    engine_test.cpp
     delta_net_test.cpp
     decoder_test.cpp
     full_attention_test.cpp
@@ -51,12 +52,26 @@ cli_test(unknown_flag 2 "Invalid argument" inspect tiny.gguf --unknown)
 
 cli_test(trace 0 "position=0 token=0;layer=0 DeltaNet conv=16 recurrent=8;layer=3 FullAttention keys=2 values=2;position=1 token=1;layer=3 FullAttention keys=4 values=4;hidden=4 h[0]=" trace decoder.gguf --ids 0,1)
 cli_test(trace_invalid_id 1 "outside vocabulary" trace decoder.gguf --ids 3)
+cli_test(trace_full 0 "layer=7 FullAttention keys=2 values=2" trace deep.gguf --ids 0 --layers 8)
+cli_test(trace_zero 2 "--layers requires a positive integer" trace deep.gguf --ids 0 --layers 0)
+cli_test(skip_mtp 0 "Layers: 8 (6 DeltaNet, 2 full attention);Skipped MTP blocks: 1" inspect deep.gguf)
+cli_test(generate_ids 0 "stdout=65,66\n;prompt=64;position=1 top: 65=;stop=eos position=3" generate generation.gguf --device cpu --ids 64 --max-new-tokens 4 --greedy --show-top 2)
+cli_test(generate_context 0 "1,0,1;stop=context position=3" generate numeric.gguf --ids 0 --context 4 --show-top 1)
+cli_test(generate_limit 0 "1,0;stop=max_new_tokens position=2" generate numeric.gguf --ids 0 --max-new-tokens 2 --show-top 1)
+cli_test(generate_overflow 1 "prompt exceeds context limit" generate numeric.gguf --ids 0,1 --context 1)
+cli_test(generate_device 2 "only --device cpu" generate numeric.gguf --ids 0 --device cuda)
+cli_test(generate_invalid_count 2 "nonnegative integer" generate numeric.gguf --ids 0 --max-new-tokens -1)
+cli_test(generate_no_input 2 "at least one prompt token" generate numeric.gguf --greedy)
+cli_test(generate_bad_id 1 "outside vocabulary" generate numeric.gguf --ids 3)
 cli_test(embedding 0 "-1,0,2,1;1,-2,0.5,0" embed numeric.gguf --ids 2,0)
 cli_test(projection 0 "1,-4,30" project explicit.gguf --hidden 1,2,3,4)
 cli_test(bad_id 1 "outside vocabulary" embed numeric.gguf --ids 3)
 cli_test(invalid_ids 2 "invalid numeric list" embed numeric.gguf --ids 2,)
 cli_test(invalid_float 2 "invalid numeric list" project numeric.gguf --hidden 1,2,nan,4)
 if(LUMEN_TOKENIZER)
+    cli_test(generate_text 0 "stdout=bc;stop=eos position=3" generate generation.gguf --prompt a --show-top 2)
+    cli_test(generate_empty 0 "stdout=;stop=eos position=1" generate generation.gguf --prompt c --show-top 1)
+    cli_test(generate_conflict 2 "conflicting generate option" generate generation.gguf --prompt a --ids 64)
     cli_test(tokenize 0 "262,256,261" tokenize tokenizer.gguf --text "<think>ab<|im_end|>")
     cli_test(detokenize 0 "<think>ab<|im_end|>" detokenize tokenizer.gguf --ids 262,256,261)
     cli_test(missing_text 2 "expected --text" tokenize tokenizer.gguf)
