@@ -19,13 +19,12 @@ auto sum_squares(Input x) -> float {
 }
 } // namespace
 
-void matvec_into(Input weights, Input input, std::span<float> output, int threads) {
-    if (input.empty() || weights.empty() || weights.size() % input.size() != 0 ||
-        weights.size() / input.size() != output.size()) {
-        throw std::invalid_argument("matrix rows must match the input width and output length");
+void matvec_into(Matrix weights, Input input, std::span<float> output, int threads) {
+    if (weights.shape() != Shape{output.size(), input.size()}) {
+        throw std::invalid_argument("expected matrix shape [output length, input length]");
     }
     const auto dot = [&](std::size_t i) {
-        const auto row = weights.subspan(i * input.size(), input.size());
+        const auto row = weights.slice(i).span();
         output[i] = std::inner_product(input.begin(), input.end(), row.begin(), 0.0F);
     };
     // Parallelize independent rows, keeping the reduction order within each row.
@@ -46,8 +45,8 @@ void matvec_into(Input weights, Input input, std::span<float> output, int thread
     }
 }
 
-auto matvec(Input weights, Input input, int threads) -> Vector {
-    Vector output(input.empty() ? 0 : weights.size() / input.size());
+auto matvec(Matrix weights, Input input, int threads) -> Vector {
+    Vector output(weights.shape()[0]);
     matvec_into(weights, input, output, threads);
     return output;
 }

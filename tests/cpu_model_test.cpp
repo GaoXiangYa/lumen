@@ -63,6 +63,8 @@ TEST(OutputProjection, MatchesReferenceAcrossTilesThreadsAndRepeatedInputs) {
         const auto* tensor = reader.document().find_tensor(name);
         ASSERT_NE(tensor, nullptr);
         const auto weights = reader.load(name);
+        const cpu::Matrix matrix{std::span{weights},
+                                 {static_cast<std::size_t>(tensor->dimensions[1]), 19}};
         for (int threads : {1, std::min(2, CpuModel::max_threads())}) {
             const cpu::OutputProjection head{reader, *tensor, threads};
             EXPECT_THROW((void)head.project({}), std::invalid_argument);
@@ -70,10 +72,10 @@ TEST(OutputProjection, MatchesReferenceAcrossTilesThreadsAndRepeatedInputs) {
             for (std::size_t j = 0; j < hidden.size(); ++j) {
                 hidden[j] = static_cast<float>(j + 1) / -7.F;
             }
-            EXPECT_EQ(head.project(hidden), cpu::matvec(weights, hidden));
+            EXPECT_EQ(head.project(hidden), cpu::matvec(matrix, hidden));
             hidden.fill(0);
             hidden.front() = 1.F;
-            EXPECT_EQ(head.project(hidden), cpu::matvec(weights, hidden));
+            EXPECT_EQ(head.project(hidden), cpu::matvec(matrix, hidden));
         }
     }
 }

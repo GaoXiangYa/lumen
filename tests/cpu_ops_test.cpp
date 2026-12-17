@@ -7,12 +7,18 @@
 namespace lumen::cpu {
 namespace {
 TEST(CpuOps, ProjectsNonSquareRowsAndAddsResidual) {
-    auto x = matvec(Vector{1, 2, 3, 4, 5, 6}, Vector{2, 0, -1});
+    const Vector weights{1, 2, 3, 4, 5, 6};
+    const Matrix matrix{std::span{weights}, {2, 3}};
+    auto x = matvec(matrix, Vector{2, 0, -1});
     EXPECT_EQ(x, (Vector{-1, 2}));
     add(x, Vector{4, 1});
     EXPECT_EQ(x, (Vector{3, 3}));
     EXPECT_THROW(add(x, Vector{1}), std::invalid_argument);
-    EXPECT_THROW((void)matvec(x, Vector{1, 2, 3}), std::invalid_argument);
+    // Equal element counts alone cannot distinguish these three layouts.
+    EXPECT_THROW((void)matvec(matrix.reshape({3, 2}), Vector{1, 2, 3}), std::invalid_argument);
+    EXPECT_THROW((void)matvec(matrix.reshape({6}), Vector{1, 2, 3}), std::invalid_argument);
+    EXPECT_THROW(matvec_into(matrix, Vector{1, 2, 3}, std::span{x}.first(1), 1),
+                 std::invalid_argument);
 }
 
 TEST(CpuOps, RmsUsesMeanWhileL2UsesSum) {

@@ -112,7 +112,8 @@ auto OutputProjection::project(Input hidden) const -> Vector {
             const auto count = std::min(rows_per_block, vocab - first);
             auto rows = std::span{block}.first(count * width);
             reader_.read(tensor_.name, first * width, rows);
-            matvec_into(rows, hidden, std::span{logits}.subspan(first, count), threads_);
+            matvec_into({rows, {count, width}}, hidden, std::span{logits}.subspan(first, count),
+                        threads_);
         }
         return logits;
     }

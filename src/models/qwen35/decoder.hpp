@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/tensor.hpp"
 #include "delta_net.hpp"
 #include "full_attention.hpp"
 #include "io/weight_reader.hpp"
@@ -23,15 +24,22 @@ class DecoderLayer {
 
   private:
     struct Linear {
-        cpu::Vector qkv_gate, beta_alpha, kernel, dt_bias, decay_rate, norm;
+        Tensor<float> qkv_gate, beta_alpha;
+        cpu::Vector kernel, dt_bias, decay_rate, norm;
     };
     struct Full {
-        cpu::Vector qkv, q_norm, k_norm;
+        Tensor<float> qkv;
+        cpu::Vector q_norm, k_norm;
     };
 
-    std::variant<Linear, Full> attention_;
-    cpu::Vector attn_norm_, output_, post_norm_;
-    cpu::Vector gate_, up_, down_;
+    using Attention = std::variant<Linear, Full>;
+    DecoderLayer(WeightReader& reader, const std::string& prefix, LayerKind kind);
+    static auto load_attention(WeightReader& reader, const std::string& prefix,
+                               LayerKind kind) -> Attention;
+
+    Attention attention_;
+    cpu::Vector attn_norm_, post_norm_;
+    Tensor<float> output_, gate_, up_, down_;
 };
 
 } // namespace lumen::qwen35
