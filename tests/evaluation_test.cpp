@@ -15,11 +15,21 @@ TEST(Evaluation, PinsIndependentQwenBaselinesToExactWeights) {
         qwen35_reference("0725dd436546a8e3cefd6b1841e13262c5ee32c98ec30747e98e508fca6a5565");
     const auto fp =
         qwen35_reference("5eed180da446ad3abab6defd4b9775c7fb33cf87530fa742a82e6c8b789421e0");
+    const auto bf16_native =
+        qwen35_reference("b49f9aa3a61b46bed2d275f8f1d8378bdb9cddc0b7f83143368ef42744bec724");
+    ASSERT_EQ(bf16_native.frames.size(), 5U);
+    const auto f16_native =
+        qwen35_reference("baff141b008cc17319489fefa83c8f6b8a8c306fa2a4f91dd7ece1713b337123");
+    ASSERT_EQ(f16_native.frames.size(), 5U);
     ASSERT_EQ(bf.frames.size(), 5U);
     ASSERT_EQ(fp.frames.size(), bf.frames.size());
     EXPECT_EQ(bf.plan.prompt, fp.plan.prompt);
     for (std::size_t i = 0; i < bf.frames.size(); ++i) {
         EXPECT_EQ(bf.frames[i].ids, fp.frames[i].ids);
+        EXPECT_EQ(bf16_native.frames[i].ids, bf.frames[i].ids);
+        EXPECT_EQ(f16_native.frames[i].ids, fp.frames[i].ids);
+        EXPECT_NE(bf16_native.frames[i].scores, bf.frames[i].scores);
+        EXPECT_NE(f16_native.frames[i].scores, fp.frames[i].scores);
         EXPECT_EQ(bf.frames[i].scores.size(), 7U);
         EXPECT_NE(bf.frames[i].scores, fp.frames[i].scores);
     }
