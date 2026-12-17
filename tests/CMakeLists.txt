@@ -151,6 +151,10 @@ if(TARGET lumen-eval)
 endif()
 
 if(LUMEN_CUDA)
+    add_test(NAME cuda_benchmark COMMAND lumen-bench deep.gguf --device cuda -p 5 -n 3 -w 1 -r 2 -o json)
+    set_tests_properties(cuda_benchmark PROPERTIES FIXTURES_REQUIRED models LABELS "cli;cuda"
+        PASS_REGULAR_EXPRESSION "\"backend\":\"cuda\".*decode_tokens_per_s"
+        SKIP_REGULAR_EXPRESSION "no CUDA-capable device|CUDA driver version is insufficient")
     add_executable(lumen_cuda_tests cuda_test.cpp)
     target_include_directories(lumen_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
     target_link_libraries(lumen_cuda_tests PRIVATE lumen_core CUDA::cudart gguf_sample ggufpp::ggufpp GTest::gtest_main)

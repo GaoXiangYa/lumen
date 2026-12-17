@@ -123,6 +123,7 @@ add_subdirectory(eval)
 
 add_executable(lumen-bench bench/main.cpp bench/benchmark.cpp)
 target_link_libraries(lumen-bench PRIVATE lumen_core)
+target_include_directories(lumen-bench PRIVATE apps)
 target_compile_definitions(lumen-bench PRIVATE
     LUMEN_BENCH_BUILD="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} $<CONFIG>")
 

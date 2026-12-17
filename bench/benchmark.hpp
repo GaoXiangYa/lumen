@@ -15,6 +15,7 @@ struct Options {
     std::size_t warmup = 1;
     int threads = 1;
     bool profile = false;
+    bool use_cuda = false;
 };
 
 struct Sample {

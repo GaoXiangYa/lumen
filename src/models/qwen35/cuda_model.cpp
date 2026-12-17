@@ -281,6 +281,10 @@ auto make_cuda_backend(const std::filesystem::path& path,
     return std::make_unique<Model>(reader, stream, prefill_chunk);
 }
 
+auto cuda_layer_count(const Backend& backend) -> std::size_t {
+    return dynamic_cast<const Model&>(backend).layers.size();
+}
+
 auto cuda_hidden_layers(const BackendSequence& sequence) -> std::vector<std::vector<float>> {
     return dynamic_cast<const Sequence&>(sequence).trace();
 }

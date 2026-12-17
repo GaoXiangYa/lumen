@@ -1,4 +1,5 @@
 #include "benchmark.hpp"
+#include "device.hpp"
 
 #include <charconv>
 #include <iomanip>
@@ -48,6 +49,7 @@ auto number(std::string_view flag, std::string_view value, bool allow_zero = fal
 
 auto parse(int argc, char** argv) -> Arguments {
     Arguments args;
+    lumen::cli::DeviceArgs device;
     auto& options = args.options;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
@@ -65,6 +67,9 @@ auto parse(int argc, char** argv) -> Arguments {
         const std::string_view value = argv[i];
         if ((flag == "-m" || flag == "--model") && args.model.empty()) {
             args.model = value;
+        } else if (flag == "--device") {
+            device.set(value);
+            options.use_cuda = device.is_cuda();
         } else if (flag == "-p" || flag == "--prompt-tokens") {
             options.prompt = number(flag, value);
         } else if (flag == "-n" || flag == "--n-gen" || flag == "--max-new-tokens") {
@@ -93,6 +98,8 @@ auto parse(int argc, char** argv) -> Arguments {
     if (args.model.empty()) {
         throw std::invalid_argument("missing GGUF path");
     }
+    if (options.use_cuda && (options.threads != 1 || options.profile))
+        throw std::invalid_argument("CPU threads and --profile require --device cpu");
     return args;
 }
 
@@ -112,7 +119,7 @@ auto peak_rss_mib() -> std::optional<double> {
 
 void table(const Arguments& args, const Report& report, std::optional<double> peak) {
     const auto& o = args.options;
-    std::cout << "lumen-bench | CPU | " LUMEN_BENCH_BUILD "\n"
+    std::cout << "lumen-bench | " << (o.use_cuda ? "CUDA" : "CPU") << " | " LUMEN_BENCH_BUILD "\n"
               << args.model << '\n'
               << "layers=" << report.layers << " threads=" << o.threads << " prompt=" << o.prompt
               << " generate=" << o.generate << " warmup=" << o.warmup
@@ -156,8 +163,9 @@ void json_path(std::string_view path) {
 
 void json(const Arguments& args, const Report& report, std::optional<double> peak) {
     const auto& o = args.options;
-    std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
-              << R"({"backend":"cpu","build":")" << LUMEN_BENCH_BUILD << R"(","model":)";
+    std::cout << std::setprecision(std::numeric_limits<double>::max_digits10) << R"({"backend":")"
+              << (o.use_cuda ? "cuda" : "cpu") << R"(","build":")" << LUMEN_BENCH_BUILD
+              << R"(","model":)";
     json_path(args.model);
     std::cout << R"(,"layers":)" << report.layers << R"(,"threads":)" << o.threads
               << R"(,"prompt_tokens":)" << o.prompt << R"(,"generated_tokens":)" << o.generate
@@ -188,7 +196,8 @@ auto main(int argc, char** argv) -> int {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "-h" || arg == "--help") {
-            std::cout << help << "CPU thread limit: " << lumen::CpuModel::max_threads() << '\n';
+            std::cout << help << lumen::cli::device_usage
+                      << "CPU thread limit: " << lumen::CpuModel::max_threads() << '\n';
             return 0;
         }
     }
