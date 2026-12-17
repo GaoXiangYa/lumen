@@ -102,9 +102,9 @@ model=Qwen3.5-0.8B-BF16.gguf
 # 5.25,-2,0
 ```
 
-`project` 按词表 ID 顺序输出全部原始 logits。第一个分数是第一行与自身的点积，即 1 + 4 + 0.25 = 5.25。真实模型的输出可达数十万个数值。当前参考实现按 128 行分块读取输出矩阵，每次投影都会重新读取权重。共享输出权重时直接读词嵌入表。
+`project` 按词表 ID 顺序输出全部原始 logits。第一个分数是第一行与自身的点积，即 1 + 4 + 0.25 = 5.25。真实模型的输出可达数十万个数值。优先使用 `output.weight`，共享权重的模型则使用 `token_embd.weight`。
 
-C++ 入口为 [Tokenizer](include/lumen/tokenizer.hpp) 和 [CpuModel](include/lumen/cpu_model.hpp)。[WeightReader](src/io/weight_reader.cpp) 支持读取整个张量或连续切片，统一转换为 FP32。CPU 模型在读取数值前检查主干形状及编码，暂不支持量化权重计算。
+C++ 入口为 [Tokenizer](include/lumen/tokenizer.hpp) 和 [CpuModel](include/lumen/cpu_model.hpp)。[WeightReader](src/io/weight_reader.cpp) 支持将整个张量或连续切片转换到 FP32，也可读取半精度张量的原始位模式。CPU 模型在读取数值前检查主干形状及编码，暂不支持量化权重计算。
 
 ### M2 实验：跟踪前四层
 
@@ -244,13 +244,20 @@ model=Qwen3.5-0.8B-BF16.gguf
 | `prefill_ms`、`prefill_tokens_per_s` | 逐个处理输入 token，截止到最后一个输入的主干计算结束。`-n 0` 可单独测预填充 |
 | `ttft_ms`、`total_ms` | 都从预填充开始，分别截止到选出首个和最后一个生成 token，不含加载时间 |
 | `decode_ms`、`decode_tokens_per_s`、`tpot_ms` | 从首 token 到末 token 的 `n - 1` 个间隔。TPOT 为每个间隔的平均毫秒数。`n < 2` 时省略这三项 |
-| `decode_forward_ms`、`logits_ms`、`sampling_ms` | 分别为首 token 之后的主干计算、全部输出的归一化与词表投影（含分块读取）、全部贪心采样的累计时间 |
+| `decode_forward_ms`、`logits_ms`、`sampling_ms` | 分别为首 token 之后的主干计算、全部输出的归一化与词表投影（含首次缓存构建或分块读取）、全部贪心采样的累计时间 |
 
 `--profile` 额外统计预填充和解码期间的嵌入、注意力投影、DeltaNet、全注意力和 FFN 耗时。这些时间已包含在主干计算中，不能与总耗时相加。分阶段计时会引入额外开销，测整体吞吐时建议关闭。
 
+### CPU 输出投影
+
+[输出投影](src/backends/cpu/output_projection.cpp) 在支持 AVX2 和 F16C 的 x86-64 CPU 上使用半精度缓存（GCC 或 Clang 构建）。首次投影时，每 32 个词表行组成一块，块内按隐藏维排列。每个 SIMD 通道独立计算一个 logit，按原顺序执行 FP32 乘法与累加。一次投影只需一次并行调度。缓存由模型持有，序列重置和后续对话均可复用。只执行预填充或查看嵌入时无需创建缓存。
+
+- 对 0.8B 的 `248320 × 1024` 输出表，BF16 和 F16 缓存各需 485 MiB。F32 输出表、缺少指令支持的机器以及配置 `-DLUMEN_PACKED_PROJECTION=OFF` 的构建沿用每次按 128 行分块读取的低内存路径。
+- `load_ms` 不包含首次投影。用 `-w 0 -r 1 -n 1` 测首次投影，`-w 1 -r 5 -n 8` 测缓存复用。报告中的 `logits_ms` 为所有生成步骤的累计值，除以生成长度即可得到每次投影的平均耗时。
+
 ### 0.8B 半精度权重与对照测试
 
-[WeightReader](src/io/weight_reader.cpp) 读取每个张量的类型。GGUF 的 `f16` 表示 IEEE FP16。两种 16 位格式都按最多 16,384 个元素分块转换到 FP32，F32 张量直接读取。嵌入、解码层和输出投影共用这条路径。CPU 运算与 KV 缓存仍使用 FP32，内存预算应按展开后的大小计算。
+[WeightReader](src/io/weight_reader.cpp) 读取每个张量的类型。GGUF 的 `f16` 表示 IEEE FP16。嵌入、解码层与低内存投影按最多 16,384 个元素分块将半精度转换到 FP32，F32 张量直接读取。启用半精度投影缓存时保留原始 16 位数据，在计算时转换。CPU 运算与 KV 缓存仍使用 FP32。
 
 可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 每次接收一份完整的 0.8B GGUF，按嵌入矩阵的实际编码选择对应的 logits 基准。以下命令假设两份文件都在当前目录。只验证一种格式时，保留循环中的对应名称即可。测试不会下载模型。
 
@@ -362,7 +369,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 已用本地 ggufpp 核对 [Unsloth 0.8B BF16 样本](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/blob/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-BF16.gguf) 的文件头和张量目录。以下数据可直接用作首个验收样例，尚未校验完整权重内容。
 
 - 架构为 `qwen35`，共 320 个张量，其中 187 个 BF16、133 个 F32，权重数据约 1.40 GiB。按张量类型选择读取路径。
-- `token_embd.weight` 的 GGUF 维度为 `[1024, 248320]`，没有单独的 `output.weight`。该样本的输出投影复用词嵌入，避免重复分配。
+- `token_embd.weight` 的 GGUF 维度为 `[1024, 248320]`，没有单独的 `output.weight`。该样本的输出投影使用词嵌入权重，启用缓存时只为投影保留一份重排后的半精度表。
 - `blk.0.attn_qkv.weight` 为 `[1024, 6144]`，`blk.3.attn_q.weight` 为 `[1024, 4096]`。后者含查询和门控，两者需要按头拆分。用非方阵测试识别转置错误。
 
 ### 2. 只给一个 GGUF，也要能正确分词

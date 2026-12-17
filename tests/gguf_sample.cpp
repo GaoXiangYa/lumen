@@ -287,6 +287,18 @@ auto make_gguf(Sample sample) -> std::string {
             }
         }
     }
+    if (sample == Sample::projection) {
+        // Multiple 32-row tiles, a partial final batch, and an odd input width.
+        for (const auto type : {bf16, f16}) {
+            tensor(type == bf16 ? "head.bf16" : "head.f16", {19, 269}, type);
+            data.resize(data.size() - 19 * 269 * 2);
+            for (unsigned i = 0; i < 19 * 269; ++i) {
+                // Both encodings include signed values and subnormals.
+                const auto bits = (i * 239U + 1) % 0x4300U;
+                u16(data, static_cast<std::uint16_t>(bits | ((i % 3 == 0) ? 0x8000U : 0)));
+            }
+        }
+    }
     if (deep) {
         tensor("blk.8.nextn.eh_proj.weight", {8, 4});
     }

@@ -33,6 +33,7 @@ endif()
 
 add_library(lumen_core STATIC
     src/backends/cpu/ops.cpp
+    src/backends/cpu/output_projection.cpp
     src/io/inspect.cpp
     src/io/weight_reader.cpp
     src/models/qwen35/config.cpp
@@ -45,6 +46,11 @@ add_library(lumen_core STATIC
 target_compile_features(lumen_core PUBLIC cxx_std_20)
 target_include_directories(lumen_core PUBLIC include PRIVATE src)
 target_link_libraries(lumen_core PRIVATE ggufpp::ggufpp)
+
+option(LUMEN_PACKED_PROJECTION "Cache 16-bit output weights for x86-64 SIMD projection" ON)
+if(LUMEN_PACKED_PROJECTION)
+    target_compile_definitions(lumen_core PRIVATE LUMEN_PACKED_PROJECTION=1)
+endif()
 
 # Row parallelism is opt-in per model. Serial inference also builds without OpenMP.
 find_package(OpenMP QUIET COMPONENTS CXX)

@@ -1,5 +1,6 @@
 #include <lumen/cpu_model.hpp>
 
+#include "backends/cpu/output_projection.hpp"
 #include "backends/cpu/profile.hpp"
 #include "decoder.hpp"
 #include "io/metadata.hpp"
@@ -20,6 +21,7 @@ struct CpuModel::Impl {
     qwen35::ModelConfig config;
     std::vector<qwen35::DecoderLayer> layers;
     cpu::Vector output_norm;
+    std::optional<cpu::OutputProjection> output;
     std::optional<TokenId> eos;
 
     auto project(cpu::Input hidden) -> cpu::Vector;
@@ -95,27 +97,17 @@ auto CpuModel::project(std::span<const float> hidden) -> std::vector<float> {
 }
 
 auto CpuModel::Impl::project(cpu::Input hidden) -> cpu::Vector {
-    const std::size_t width = config.hidden, vocab = config.vocab;
+    const std::size_t width = config.hidden;
     if (hidden.size() != width) {
         throw std::invalid_argument("projection expects " + std::to_string(width) +
                                     " values, got " + std::to_string(hidden.size()));
     }
-    // Tied models use the same rows for lookup and output. Each logit is the
-    // dot product of one vocabulary row with the final normalized hidden state.
-    const auto& doc = weights.document();
-    const auto* name = doc.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
-    cpu::Vector logits(vocab);
-
-    // Keep the reference path usable without materializing a second FP32 weight table.
-    constexpr std::size_t rows_per_block = 128;
-    cpu::Vector block(std::min(rows_per_block, vocab) * width);
-    for (std::size_t first = 0; first < vocab; first += rows_per_block) {
-        const auto count = std::min(rows_per_block, vocab - first);
-        auto rows = std::span{block}.first(count * width);
-        weights.read(name, first * width, rows);
-        cpu::matvec_into(rows, hidden, std::span{logits}.subspan(first, count), threads);
+    if (!output) {
+        const auto& doc = weights.document();
+        const auto* tensor = doc.find_tensor("output.weight");
+        output.emplace(weights, tensor ? *tensor : *doc.find_tensor("token_embd.weight"), threads);
     }
-    return logits;
+    return output->project(hidden);
 }
 
 auto CpuModel::start_sequence(std::optional<std::size_t> layer_limit) -> CpuSequence {

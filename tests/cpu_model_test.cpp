@@ -1,7 +1,9 @@
 #include <lumen/cpu_model.hpp>
 
+#include "backends/cpu/output_projection.hpp"
 #include "sample_file.hpp"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -52,6 +54,28 @@ TEST(CpuModel, IndependentProjectionUsesOutputMatrix) {
     const SampleFile sample{Sample::explicit_layers};
     CpuModel model{sample.path()};
     EXPECT_EQ(model.project(std::array{1.F, 2.F, 3.F, 4.F}), (std::vector{1.F, -4.F, 30.F}));
+}
+
+TEST(OutputProjection, MatchesReferenceAcrossTilesThreadsAndRepeatedInputs) {
+    const SampleFile sample{Sample::projection};
+    WeightReader reader{sample.path()};
+    for (const auto* name : {"head.bf16", "head.f16"}) {
+        const auto* tensor = reader.document().find_tensor(name);
+        ASSERT_NE(tensor, nullptr);
+        const auto weights = reader.load(name);
+        for (int threads : {1, std::min(2, CpuModel::max_threads())}) {
+            const cpu::OutputProjection head{reader, *tensor, threads};
+            EXPECT_THROW((void)head.project({}), std::invalid_argument);
+            std::array<float, 19> hidden{};
+            for (std::size_t j = 0; j < hidden.size(); ++j) {
+                hidden[j] = static_cast<float>(j + 1) / -7.F;
+            }
+            EXPECT_EQ(head.project(hidden), cpu::matvec(weights, hidden));
+            hidden.fill(0);
+            hidden.front() = 1.F;
+            EXPECT_EQ(head.project(hidden), cpu::matvec(weights, hidden));
+        }
+    }
 }
 } // namespace
 } // namespace lumen::test
