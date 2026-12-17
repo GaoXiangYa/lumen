@@ -1,6 +1,6 @@
 # Lumen 开发计划
 
-**M3.5 会话与跨轮复用已实现**，下一步是 **M3.6 正确性评估**。先固定 CPU 参考数据，再将逐步对照流程用于 CUDA 和量化整模验收。
+**M3.6 正确性评估已实现**，下一步是 **M4.1 单卡 CUDA 算子**。先用小张量验证设备缓冲区、RMSNorm 和 cuBLAS 矩阵乘，再扩展至有状态算子。
 
 范围限定为 C++20、GGUF、CPU 与单卡 CUDA。先用 Qwen3.5 Dense 0.8B 文本主干讲清推理流程，再依次验证 2B、4B、9B。27B、多卡与 HTTP 服务不排期。
 
@@ -9,6 +9,7 @@
 - M0～M3 已打通 GGUF 检查、分词、权重读取、逐层跟踪与单请求贪心生成。M3.1 支持 GGUF 聊天模板和多轮流式对话，M3.2 提供 [CPU 基准及输出投影实测](bench/cpu-projection.md)。
 - M3.3 通过 [Backend 和 BackendSequence](include/lumen/backend.hpp) 分离模型与请求状态。默认实现为 CPU，另有[独立 C++ 接入示例](examples/custom-backend/main.cpp)。
 - M3.4 支持请求级采样。M3.5 支持[跨轮复用与完整重放](README.md#m35-实验观察跨轮复用)，通过 `lumen-cli --show-reuse` 观察预填充量。
+- M3.6 支持[固定历史与独立生成对照](eval/README.md)，已记录 0.8B BF16 和 F16 的独立 CPU 基线。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序
@@ -29,7 +30,7 @@
 
 例如输入分数为 `[ln 4, ln 2, 0, 0]`，温度为 1，K 为 3，先留下 ID 0、1、2，概率为 `[4/7, 2/7, 1/7]`。P 为 0.8 时留下 ID 0、1，最终概率为 `[2/3, 1/3]`。直接验证候选和概率，避免靠随机抽样次数判断算法是否正确。
 
-**整模回归待复测**　微型模型与独立运行时测试已覆盖上述采样行为。取得 [README 记录的两份完整 GGUF](README.md#08b-半精度权重与对照测试) 后，分别运行 `DefaultAndTopOneMatchGreedyContinuation`，确认默认贪心和 Top-K=1 与原来的五步对照值一致。
+**整模回归已复测**　[M3.6 的两份完整 GGUF](eval/README.md#08b-实测)均通过 `DefaultAndTopOneMatchGreedyContinuation`，默认贪心和 Top-K=1 与五步参考 ID 一致。
 
 仅开发采样和请求控制时可跳过模型、分词器和聊天依赖。
 
@@ -48,13 +49,14 @@ ctest --test-dir build-runtime --output-on-failure
 | [运行时](tests/backend_test.cpp) | 检查真实前向次数、未回送的末尾 ID、EOS、上下文、空额度、取消、异常及重试 |
 | [CPU](tests/cpu_sequence_test.cpp) 与[交错会话](tests/engine_test.cpp) | 八层微型模型逐层核对隐藏向量、KV、卷积窗口和递推矩阵。对比多轮 logits、输出 ID、位置和停止原因 |
 | [聊天模板](tests/chat_template_test.cpp) 与[交互程序](tests/interactive.cmake) | 验证正常复用、切换思考模式、历史重编码、清空和上下文超限后重试 |
-| [完整 0.8B](tests/reference_test.cpp) | `SessionSuffixMatchesFullVocabularyReplay` 已编译，待使用两份匹配的完整 GGUF 执行 |
+| [完整 0.8B](tests/reference_test.cpp) | `SessionSuffixMatchesFullVocabularyReplay` 在 M3.6 的 BF16 和 F16 文件上均通过 |
 
-### M3.6 推理正确性评估
+### M3.6 推理正确性评估（已实现）
 
-把现有[真实模型对照测试](tests/reference_test.cpp)扩展为可重复运行的评估流程。固定模型哈希、参考实现版本、输入 ID、解码参数和后端信息。在相同历史下逐步对比 logits、Top-K、贪心 ID 和停止原因。先在 CPU 上建立 BF16 与 F16 各自的基线，随后复用到量化和 CUDA。
+[评估工具](eval/README.md)固定 GGUF 哈希、参考版本、提示词 ID、上下文、生成上限和后端信息。第一遍沿参考历史对照 logits、Top-K 和贪心 ID，第二遍独立生成并检查停止原因。报告最大绝对与相对误差、首个差异位置、候选 ID 和分数。双方提供隐藏向量时还能定位异常层。
 
-**验收**　给出最大绝对误差、相对误差、首个差异位置和候选 ID。若后端提供层跟踪，再定位首个异常层。用人为扰动验证能捕获偏差。默认测试仍可在没有真实模型的环境中运行，真实权重与大型参考数据无需提交到仓库。
+- [GoogleTest](tests/evaluation_test.cpp) 与 [CLI 回归](tests/evaluation.cmake)用微型模型验证分数与隐藏向量扰动、历史分叉、停止条件和错误哈希。默认构建和测试无需真实权重或 llama.cpp。
+- [0.8B 实测](eval/README.md#08b-实测)中，两份新 GGUF 各通过 8 项整模回归。32 步全词表对照中 F16 通过。BF16 的 Top-5 首次在位置 10 不同，位置 12 贪心分叉，重复实验复现了该差异。保留严格的候选判据，跨实现逐层定位仍待补充。
 
 ## 后端与模型扩展
 

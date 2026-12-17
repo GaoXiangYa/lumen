@@ -35,7 +35,7 @@ export LUMEN_MODEL=/path/to/Qwen3.5-0.8B-BF16.gguf
 
 需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。CPU 推理无需 CUDA、Rust、Python 或 llama.cpp。
 
-聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。可配置 `-DLUMEN_CHAT=OFF` 跳过这两个依赖。关闭 `LUMEN_TOKENIZER` 也会关闭聊天功能。关闭聊天功能后仍可构建 `lumen` 和 `lumen-bench`。
+聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。可配置 `-DLUMEN_CHAT=OFF` 跳过 minja。检测到 JSON 子模块时默认构建 [lumen-eval](eval/README.md)，同时关闭 `LUMEN_CHAT` 和 `LUMEN_EVAL` 可以跳过 JSON。关闭 `LUMEN_TOKENIZER` 也会关闭聊天功能。关闭聊天功能后仍可构建 `lumen` 和 `lumen-bench`。
 
 默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。配置时追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖，仍可检查文件、按 ID 提取嵌入、跟踪解码层、执行投影和按 ID 生成。
 
@@ -376,11 +376,25 @@ printf '/thinking on\nx\n/thinking off\ny\n' | ./build/lumen-cli build/tests/ses
 
 `GenerationResult` 末尾新增 `reused_tokens`。使用结构化绑定读取结果时需绑定四个字段，也可按成员名读取。
 
+### M3.6 实验：定位推理差异
+
+用 CTest 生成的八层模型记录全词表 logits 和各层隐藏向量，随后重放相同的提示词和参考 ID。评估器还会独立运行一次贪心生成，核对输出和停止原因。
+
+```sh
+./build/lumen-eval record build/tests/deep.gguf --ids 0,1 \
+    --max-new-tokens 3 --top-k 2 --layers > build/deep.reference.json
+./build/lumen-eval check build/tests/deep.gguf build/deep.reference.json
+```
+
+把参考文件中的 `frames[1].hidden[3][0]` 改为 `1000` 后再检查，报告会给出 `first_difference=3`，对应步骤的 `first_bad_layer=3`。退出码 0 表示通过，1 表示发现差异，2 表示无法完成对照。
+
+使用 `./build/lumen-eval check "$model" --qwen35 --threads 4` 可运行内置的五步抽样对照。完整的 [M3.6 实验说明](eval/README.md)提供独立 llama.cpp 导出命令、参考哈希和报告解读。本次新转出的 0.8B 两份文件均通过五步抽样。32 步全词表对照中，F16 通过，BF16 在位置 10 的 Top-5 集合和位置 12 的贪心 ID 上出现差异。
+
 ### 0.8B 半精度权重与对照测试
 
 [WeightReader](src/io/weight_reader.cpp) 读取每个张量的类型。GGUF 的 `f16` 表示 IEEE FP16。嵌入、解码层与低内存投影按最多 16,384 个元素分块将半精度转换到 FP32，F32 张量直接读取。启用半精度投影缓存时保留原始 16 位数据，在计算时转换。CPU 运算与 KV 缓存仍使用 FP32。
 
-可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 每次接收一份完整的 0.8B GGUF，按嵌入矩阵的实际编码选择对应的 logits 基准。以下命令假设两份文件都在当前目录。只验证一种格式时，保留循环中的对应名称即可。测试不会下载模型。
+可选的 [GoogleTest 对照用例](tests/reference_test.cpp) 每次接收一份完整的 0.8B GGUF，按完整文件 SHA-256 选择对应的 logits 基准，支持下表和 [M3.6 实测](eval/README.md#08b-实测)中的四份文件。以下命令假设两份文件都在当前目录。只验证一种格式时，保留循环中的对应名称即可。测试不会下载模型。
 
 ```sh
 for precision in BF16 F16; do
@@ -399,7 +413,7 @@ done
 - M2 使用相同版本 GGUF 的前四层全部 53 个张量和四行输入嵌入，独立用 NumPy FP64 按整段输入计算参考值。BF16 样本开发时逐元素比较 4 个位置的 16 份隐藏向量及其缓存，隐藏向量最大绝对误差为 `4.90e-6` 以内，缓存最大绝对误差为 `2.36e-5` 以内。F16 的前四层回归沿用这些 BF16 检查点和原有容差。
 - 仓库中的 `FourTokenDecoderTraceAndReset` 回归测试保存每个位置、每层的输出首元素、输出与缓存的范数，并校验重置后所有隐藏向量能逐元素复现。默认单元测试另外覆盖合并和拆分的投影权重、不同 K/V 头数以及请求隔离。
 
-两份实测文件各有 335 个张量，其中 195 个为对应的半精度格式，140 个为 F32。`block_count=25` 包含末尾一个 MTP 模块。Lumen 核对 `nextn_predict_layers=1` 和最后一块的 `nextn.eh_proj.weight`，跳过该模块，只执行 24 层主干。M0 表中 320 个张量的旧版文件没有这个附加模块。
+以下为早期两份 GGUF 的独立实验记录。两份实测文件各有 335 个张量，其中 195 个为对应的半精度格式，140 个为 F32。`block_count=25` 包含末尾一个 MTP 模块。Lumen 核对 `nextn_predict_layers=1` 和最后一块的 `nextn.eh_proj.weight`，跳过该模块，只执行 24 层主干。M0 表中 320 个张量的旧版文件没有这个附加模块。
 
 | Qwen3.5-0.8B 权重 | GGUF 的 SHA-256 | 相对同文件 llama.cpp 的最大 logits 绝对误差 |
 | --- | --- | ---: |
@@ -514,7 +528,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ## 交付路线与验收
 
-详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，下一阶段完善正确性评估，单卡 CUDA 从小张量对照开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
+详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，下一阶段从单卡 CUDA 小张量对照开始。CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
 
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
@@ -527,7 +541,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.3 · 后端抽象（已完成） | 可注入的 `Backend`、独立请求序列、`lumen::runtime` 和外部 CMake 示例 | 不依赖 GGUF 即可运行自定义后端。对照默认与显式 CPU 入口，验证预填充、取消、流式回调和错误恢复 |
 | M3.4 · 采样系统（已实现） | [采样模块](include/lumen/sampler.hpp)支持贪心、Temperature、Top-K、Top-P、Min-P、重复惩罚和随机种子 | 手算候选分布，检查固定种子复现和默认贪心回归 |
 | M3.5 · 会话管理（已实现） | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
-| M3.6 · 正确性评估 | 固定历史和参考版本，逐步比较不同后端与精度 | 报告误差、首个差异位置与候选 ID，验证异常可检出 |
+| M3.6 · 正确性评估（已实现） | [固定历史回放和独立生成](eval/README.md)，按模型哈希匹配参考 | 对比全词表、Top-K、贪心 ID 和停止原因。通过人为扰动验证位置和层号 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先用 0.8B Q4_1 验证，再支持 Q8_0、Q4_0 与 Q4_K_M 所需的混合编码 | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。量化读取可在 M4 前独立开展 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |
@@ -543,7 +557,7 @@ ctest --test-dir build -L cli --output-on-failure
 ```
 
 - **默认测试**用手算的小张量和最小 GGUF 样本，覆盖数值、边界与错误路径。CPU 开启编译器警告、clang-tidy、ASan 和 UBSan 检查。
-- **全模型测试**固定 GGUF 哈希、参考实现版本、输入 ID 和解码参数。使用 llama.cpp 离线导出对照数据。逐步喂给两端相同的历史 token，记录首个偏差的层和位置。按算子与精度设绝对、相对容差，另外报告 top-k 和贪心结果。
+- **全模型测试**固定 GGUF 哈希、参考实现版本、输入 ID 和解码参数。使用 llama.cpp 离线导出对照数据。逐步喂给两端相同的历史 token，记录首个偏差的位置。参考数据包含隐藏向量时再定位异常层。按算子与精度设绝对、相对容差，另外报告 top-k 和贪心结果。
 - **性能测试**固定硬件、精度、提示词长度和生成长度，预热后分别记录加载耗时、首 token 延迟、prefill 与 decode 的 tokens/s、峰值内存和显存。GPU 计时明确同步边界。
 
 ### 从参考项目借鉴什么
