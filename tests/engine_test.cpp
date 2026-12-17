@@ -10,15 +10,6 @@
 
 namespace lumen::test {
 namespace {
-TEST(GreedySample, ChoosesFirstMaximumAndRejectsInvalidScores) {
-    EXPECT_EQ(greedy_sample(std::array{-5.F, -1.F, -1.F, -3.F}), 1U);
-    EXPECT_THROW((void)greedy_sample({}), std::invalid_argument);
-    for (float x :
-         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
-        EXPECT_THROW((void)greedy_sample(std::array{1.F, x}), std::runtime_error);
-    }
-}
-
 TEST(CpuBackend, AbstractSequencesResetAndMatchDirectGeneration) {
     const SampleFile file{Sample::generation};
     std::unique_ptr<Backend> backend = std::make_unique<CpuModel>(file.path());

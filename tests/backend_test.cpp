@@ -78,16 +78,19 @@ TEST(Backend, InjectedModelUsesBulkPrefillAndSharedGenerationPolicy) {
     GenerationOptions options;
     std::vector<TokenId> stream;
     std::vector<std::size_t> positions;
+    std::vector<std::vector<float>> raw_logits;
     options.on_token = [&](TokenId token) { stream.push_back(token); };
     options.on_logits = [&](auto pos, auto scores) {
         positions.push_back(pos);
-        EXPECT_EQ(scores.size(), 3U);
+        raw_logits.emplace_back(scores.begin(), scores.end());
     };
     const auto result = engine.generate(prompt, options);
     EXPECT_EQ(result.stop_reason, StopReason::eos);
     EXPECT_EQ(result.tokens, (std::vector<TokenId>{1}));
     EXPECT_EQ(stream, result.tokens);
     EXPECT_EQ(positions, (std::vector<std::size_t>{2, 3}));
+    // Diagnostics include the EOS decision and must see unmodified backend scores.
+    EXPECT_EQ(raw_logits, (std::vector<std::vector<float>>{{0.F, 2.F, 1.F}, {0.F, 2.F, 3.F}}));
     EXPECT_EQ(calls.steps, (std::vector<TokenId>{0, 1, 1}));
     EXPECT_EQ(calls.prefills, 1);
     EXPECT_EQ(calls.destroyed, 1);
