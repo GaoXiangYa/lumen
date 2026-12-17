@@ -39,6 +39,40 @@ TEST(Engine, ProjectsOnlyLastPromptPositionAndStopsBeforeFeedingBackEos) {
     EXPECT_EQ(first_eos.position, 1U);
 }
 
+TEST(Engine, StreamsBeforeTheNextProjectionAndNeverEmitsEos) {
+    const SampleFile file{Sample::generation};
+    Engine engine{file.path()};
+    GenerationOptions options;
+    std::vector<TokenId> streamed;
+    std::size_t decisions = 0;
+    options.on_logits = [&](auto, auto) { EXPECT_EQ(streamed.size(), decisions++); };
+    options.on_token = [&](TokenId id) { streamed.push_back(id); };
+    const auto result = engine.generate(std::array<TokenId, 1>{64}, options);
+    EXPECT_EQ(decisions, 3U);
+    EXPECT_EQ(streamed, (std::vector<TokenId>{65, 66}));
+    EXPECT_EQ(streamed, result.tokens);
+}
+
+TEST(Engine, CancelsBeforePrefillAndBetweenTokensWithoutLeakingState) {
+    const SampleFile file{Sample::generation};
+    Engine engine{file.path()};
+    const std::array<TokenId, 1> prompt{64};
+    GenerationOptions options;
+    bool stop = true;
+    options.should_stop = [&] { return stop; };
+    options.on_token = [&](TokenId) { stop = true; };
+    const auto before = engine.generate(prompt, options);
+    EXPECT_EQ(before.stop_reason, StopReason::cancelled);
+    EXPECT_EQ(before.position, 0U);
+    EXPECT_TRUE(before.tokens.empty());
+    stop = false;
+    const auto partial = engine.generate(prompt, options);
+    EXPECT_EQ(partial.stop_reason, StopReason::cancelled);
+    EXPECT_EQ(partial.position, 1U);
+    EXPECT_EQ(partial.tokens, (std::vector<TokenId>{65}));
+    EXPECT_EQ(engine.generate(prompt).tokens, (std::vector<TokenId>{65, 66}));
+}
+
 TEST(Engine, HonorsLengthAndContextWithoutAnExtraStep) {
     const SampleFile file{Sample::numeric};
     Engine engine{file.path()};

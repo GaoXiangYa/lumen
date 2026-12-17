@@ -55,15 +55,32 @@ auto Engine::generate(std::span<const TokenId> prompt,
         return result;
     }
 
+    const auto cancelled = [&] {
+        if (options.should_stop && options.should_stop()) {
+            result.stop_reason = StopReason::cancelled;
+            return true;
+        }
+        return false;
+    };
+    if (cancelled()) {
+        return result;
+    }
     auto sequence = model_.start_sequence();
     for (const auto id : prompt) {
+        if (cancelled()) {
+            result.position = sequence.position();
+            return result;
+        }
         sequence.step(id);
     }
 
     // The last prompt position predicts the first new token. Only feed a
     // sampled token back when another prediction is actually needed.
-    while (true) {
+    while (!cancelled()) {
         const auto logits = sequence.logits();
+        if (cancelled()) {
+            break;
+        }
         const auto id = greedy_sample(logits);
         if (options.on_logits) {
             options.on_logits(sequence.position(), logits);
@@ -73,7 +90,10 @@ auto Engine::generate(std::span<const TokenId> prompt,
             break;
         }
         result.tokens.push_back(id);
-        if (result.tokens.size() == limit) {
+        if (options.on_token) {
+            options.on_token(id);
+        }
+        if (result.tokens.size() == limit || cancelled()) {
             break;
         }
         sequence.step(id);

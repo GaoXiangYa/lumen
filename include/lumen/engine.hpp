@@ -6,7 +6,7 @@
 
 namespace lumen {
 
-enum class StopReason { eos, max_new_tokens, context };
+enum class StopReason { eos, max_new_tokens, context, cancelled };
 
 struct GenerationOptions {
     std::size_t max_new_tokens = 32;
@@ -15,6 +15,10 @@ struct GenerationOptions {
     // Called once per sampling decision (including EOS). The scores are
     // borrowed for the duration of the call. Position counts completed steps.
     std::function<void(std::size_t position, std::span<const float> logits)> on_logits;
+    // Synchronous, once per emitted token, before the next forward pass. Never includes EOS.
+    std::function<void(TokenId)> on_token;
+    // Polled between steps, including prefill. Cancellation returns any tokens already emitted.
+    std::function<bool()> should_stop;
 };
 
 struct GenerationResult {
@@ -31,6 +35,7 @@ class Engine {
   public:
     explicit Engine(const std::filesystem::path& path) : model_{path} {}
 
+    [[nodiscard]] auto max_context() const -> std::size_t { return model_.max_context(); }
     [[nodiscard]] auto generate(std::span<const TokenId> prompt,
                                 const GenerationOptions& options = {}) -> GenerationResult;
 

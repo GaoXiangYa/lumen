@@ -14,6 +14,10 @@ Status: implemented
 
 `Engine::generate()` 按提示词与续写的总长度限制上下文。位置单独统计成功前向的次数。只有还需预测下一个 token 才回送刚选出的 ID。EOS 不写入输出或缓存。没有生成空间时，验证输入后立即返回，位置为零。
 
+`GenerationOptions::on_token` 在每个非 EOS 的 ID 进入结果后同步执行，先于下一步前向。它不依赖文本功能，调用者可以立即显示结果。`on_logits` 仍包括 EOS 的采样决策。仅从分数回调重新选 token 会把采样策略复制到应用。先生成完整回答再拆成片段也无法缩短首次显示的等待时间。
+
+`should_stop` 允许在预填充和解码步骤间取消。引擎返回已经发出的 ID 和实际位置，当前算子执行期间仍需等待。每次请求的序列独立，取消不会留下半步状态。同步回调中的耗时直接计入生成时间。
+
 [权重读取](2026-12-17-half-weights.md)按张量编码将 BF16、F16 和 F32 权重提供给 FP32 前向计算。
 
 [聊天模板](2026-12-17-chat-template.md)在分词前处理消息。引擎仍只接受 ID，原始续写路径不受模板影响。
@@ -30,4 +34,4 @@ Status: implemented
 
 ## Testing
 
-运行 `ctest --test-dir build --output-on-failure`。八层微型模型覆盖交错跟踪和重置，带词表的模型覆盖首步与连续生成、EOS 和输出格式。配置 `LUMEN_TEST_MODEL` 后用 `ctest --test-dir build -L reference --output-on-failure` 核对四层检查点与 24 层固定历史的五步 logits。README 记录模型哈希和独立对照参数。
+运行 `ctest --test-dir build --output-on-failure`。八层微型模型覆盖交错跟踪和重置，带词表的模型覆盖首步与连续生成、EOS、逐 token 回调的时序、取消后的新请求和输出格式。配置 `LUMEN_TEST_MODEL` 后用 `ctest --test-dir build -L reference --output-on-failure` 核对四层检查点与 24 层固定历史的五步 logits。README 记录模型哈希和独立对照参数。
