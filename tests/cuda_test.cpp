@@ -3,8 +3,12 @@
 #include "backends/cuda/ops.hpp"
 #include "models/qwen35/delta_net.hpp"
 #include "models/qwen35/full_attention.hpp"
+#include "sample_file.hpp"
 #include <cmath>
 #include <gtest/gtest.h>
+#include <lumen/cpu_model.hpp>
+#include <lumen/cuda_backend.hpp>
+#include <lumen/engine.hpp>
 
 namespace lumen::test {
 namespace {
@@ -184,6 +188,37 @@ TEST_F(CudaTest, DeltaNetMatchesRawHistoryAndAllRecurrentColumns) {
             if (history)
                 near(download(*state.history, stream), ref.history);
         }
+    }
+}
+
+TEST_F(CudaTest, WholeModelKeepsIndependentSequencesAcrossGrowthAndReset) {
+    for (const auto kind :
+         {Sample::deep_decoder, Sample::fused_decoder, Sample::explicit_layers, Sample::f16}) {
+        SampleFile file{kind};
+        CpuModel cpu{file.path()};
+        auto gpu = make_cuda_backend(file.path());
+        EXPECT_EQ(gpu->info().name, "cuda");
+        auto ref = cpu.start_sequence();
+        auto a = gpu->create_sequence(), b = gpu->create_sequence();
+        EXPECT_THROW((void)a->logits(), std::logic_error);
+        EXPECT_THROW(a->step(static_cast<TokenId>(cpu.vocab_size())), std::out_of_range);
+        b->step(0);
+        const auto saved = b->logits();
+        for (std::size_t t = 0; t < std::min<std::size_t>(12, cpu.max_context()); ++t) {
+            const auto id = static_cast<TokenId>(t % cpu.vocab_size());
+            ref.step(id);
+            a->step(id);
+            near(a->logits(), ref.logits(), 1e-4F);
+            const auto trace = cuda_hidden_layers(*a);
+            ASSERT_EQ(trace.size(), ref.layer_count());
+            for (std::size_t i = 0; i < trace.size(); ++i)
+                near(trace[i], ref.layer(i).hidden, 1e-4F);
+        }
+        EXPECT_EQ(b->logits(), saved);
+        a->reset();
+        EXPECT_EQ(a->position(), 0U);
+        a->step(0);
+        EXPECT_EQ(a->logits(), saved);
     }
 }
 } // namespace
