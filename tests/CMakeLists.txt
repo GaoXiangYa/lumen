@@ -133,3 +133,9 @@ if(LUMEN_TEST_MODEL)
     target_compile_definitions(lumen_reference_tests PRIVATE LUMEN_TEST_MODEL="${LUMEN_TEST_MODEL}")
     gtest_discover_tests(lumen_reference_tests PROPERTIES LABELS reference)
 endif()
+
+if(TARGET lumen-eval)
+    add_test(NAME evaluation_cli COMMAND ${CMAKE_COMMAND}
+        "-DCLI=$<TARGET_FILE:lumen-eval>" -P "${CMAKE_CURRENT_SOURCE_DIR}/evaluation.cmake")
+    set_tests_properties(evaluation_cli PROPERTIES FIXTURES_REQUIRED models LABELS cli)
+endif()

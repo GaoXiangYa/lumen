@@ -1,0 +1,122 @@
+#include "arguments.hpp"
+#include "cpu.hpp"
+#include "json.hpp"
+#include "sha256.hpp"
+
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace lumen;
+using namespace lumen::eval;
+using cli::parse_number;
+using cli::UsageError;
+constexpr std::string_view usage =
+    "Usage: lumen-eval record MODEL.gguf --ids ID,ID,... [--context N] [--max-new-tokens N]\n"
+    "                         [--top-k K] [--layers] [--threads N] > reference.json\n"
+    "       lumen-eval check MODEL.gguf reference.json [--atol A] [--rtol R] [--threads N]\n"
+    "  Defaults: model context, 5 greedy decisions, top 1, 1 CPU thread, exact comparison.\n";
+
+auto parse_ids(std::string_view value) -> std::vector<TokenId> {
+    std::vector<TokenId> prompt;
+    for (;;) {
+        const auto comma = value.find(',');
+        prompt.push_back(parse_number<TokenId>(value.substr(0, comma), "invalid --ids"));
+        if (comma == value.npos) {
+            return prompt;
+        }
+        value.remove_prefix(comma + 1);
+    }
+}
+
+auto run(std::span<char*> args) -> int {
+    if (args.size() == 2 && std::string_view{args[1]} == "--help") {
+        std::cout << usage;
+        return 0;
+    }
+    if (args.size() < 4) {
+        throw UsageError("missing arguments");
+    }
+    const std::string_view mode = args[1];
+    const bool recording = mode == "record";
+    if (!recording && mode != "check") {
+        throw UsageError("expected record or check");
+    }
+    Plan plan{{}, 0, 5, 1};
+    std::optional<std::size_t> context;
+    Tolerance tolerance;
+    bool layers = false;
+    int threads = 1;
+    for (std::size_t i = recording ? 3U : 4U; i < args.size(); ++i) {
+        const std::string_view flag = args[i];
+        if (recording && flag == "--layers") {
+            layers = true;
+            continue;
+        }
+        if (++i == args.size()) {
+            throw UsageError("missing value for " + std::string{flag});
+        }
+        const std::string_view value = args[i];
+        if (flag == "--threads") {
+            threads = parse_number<int>(value, "invalid --threads");
+        } else if (recording && flag == "--ids") {
+            plan.prompt = parse_ids(value);
+        } else if (recording && flag == "--context") {
+            context = parse_number<std::size_t>(value, "invalid --context");
+        } else if (recording && flag == "--max-new-tokens") {
+            plan.max_new_tokens = parse_number<std::size_t>(value, "invalid --max-new-tokens");
+        } else if (recording && flag == "--top-k") {
+            plan.top_k = parse_number<std::size_t>(value, "invalid --top-k");
+        } else if (!recording && flag == "--atol") {
+            tolerance.absolute = parse_number<double>(value, "invalid --atol");
+        } else if (!recording && flag == "--rtol") {
+            tolerance.relative = parse_number<double>(value, "invalid --rtol");
+        } else {
+            throw UsageError("unknown option " + std::string{flag});
+        }
+    }
+    if (threads < 1 || tolerance.absolute < 0 || tolerance.relative < 0 ||
+        (recording &&
+         (plan.prompt.empty() || !plan.top_k || !plan.max_new_tokens || context == 0))) {
+        throw UsageError("invalid evaluation parameters");
+    }
+    const std::filesystem::path model = args[2];
+    const std::string build = LUMEN_EVAL_BUILD;
+    if (recording) {
+        CpuModel cpu{model, threads};
+        plan.context = context.value_or(cpu.max_context());
+        auto ref = record(cpu, plan, layers ? LayerReader{cpu_layers} : LayerReader{});
+        ref.source = build + " threads=" + std::to_string(threads);
+        ref.sha256 = sha256(model);
+        write_reference(std::cout, ref);
+        return 0;
+    }
+    std::ifstream file{args[3]};
+    if (!file) {
+        throw std::runtime_error("cannot open reference");
+    }
+    const auto ref = read_reference(file);
+    const auto digest = sha256(model);
+    if (ref.sha256 != digest) {
+        throw std::runtime_error("model SHA-256 mismatch: expected " + ref.sha256 + ", got " +
+                                 digest);
+    }
+    const auto result =
+        evaluate(std::make_unique<CpuModel>(model, threads), ref, tolerance, cpu_layers);
+    write_report(std::cout, result, ref, tolerance, build, threads);
+    return result.first_difference ? 1 : 0;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        std::cout.exceptions(std::ios::badbit | std::ios::failbit);
+        return run({argv, static_cast<std::size_t>(argc)});
+    } catch (const lumen::cli::UsageError& error) {
+        std::cerr << error.what() << '\n' << usage;
+    } catch (const std::exception& error) {
+        std::cerr << "lumen-eval: " << error.what() << '\n';
+    }
+    return 2;
+}

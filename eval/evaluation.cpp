@@ -130,7 +130,11 @@ auto evaluate(std::unique_ptr<Backend> backend, const Reference& ref, Tolerance 
         const auto scores = sequence->logits();
         require(sequence->position() == step.position, "incorrect backend position");
         step.actual_top = rank(scores, {}, plan.top_k, ref.vocab_size);
-        step.top_k_match = std::ranges::is_permutation(step.actual_top, step.expected_top);
+        auto expected_set = step.expected_top;
+        auto actual_set = step.actual_top;
+        std::ranges::sort(expected_set);
+        std::ranges::sort(actual_set);
+        step.top_k_match = actual_set == expected_set;
         std::vector<float> sampled;
         for (auto id : frame.ids) {
             sampled.push_back(scores[id]);

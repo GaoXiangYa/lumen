@@ -102,9 +102,7 @@ if(LUMEN_CHAT)
     target_link_libraries(lumen-cli PRIVATE lumen_core ICU::uc)
 endif()
 
-add_library(lumen_evaluation STATIC eval/evaluation.cpp)
-target_link_libraries(lumen_evaluation PUBLIC lumen::runtime)
-target_include_directories(lumen_evaluation PUBLIC eval)
+add_subdirectory(eval)
 
 add_executable(lumen-bench bench/main.cpp bench/benchmark.cpp)
 target_link_libraries(lumen-bench PRIVATE lumen_core)
