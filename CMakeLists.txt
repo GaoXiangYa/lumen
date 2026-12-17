@@ -75,6 +75,11 @@ if(LUMEN_CHAT)
     target_link_libraries(lumen-cli PRIVATE lumen_core ICU::uc)
 endif()
 
+add_executable(lumen-bench bench/main.cpp bench/benchmark.cpp)
+target_link_libraries(lumen-bench PRIVATE lumen_core)
+target_compile_definitions(lumen-bench PRIVATE
+    LUMEN_BENCH_BUILD="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} $<CONFIG>")
+
 add_executable(lumen apps/lumen.cpp)
 target_link_libraries(lumen PRIVATE lumen_core)
 

@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已支持多轮流式对话。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
+**已支持多轮流式对话和 CPU 性能基准。** Lumen 可以在 CPU 上执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数并贪心续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
 
 ## 直接对话
 
@@ -35,7 +35,7 @@ export LUMEN_MODEL=/path/to/Qwen3.5-0.8B-BF16.gguf
 
 需要 C++20 编译器和 CMake 3.20 或更高版本。默认启用测试，使用本机安装的 GoogleTest（GTest）。仅构建引擎和 CLI 时可在配置命令后追加 `-DBUILD_TESTING=OFF`，此时无需 GoogleTest。默认构建会下载固定版本的 [ggufpp](https://github.com/GaoXiangYa/ggufpp/tree/381dd7187bcc9ff9c6474e5a3c3673ac43d003d4) 并校验 SHA-256。CPU 推理无需 CUDA、Rust、Python 或 llama.cpp。
 
-聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。仅使用分词和普通续写时，可配置 `-DLUMEN_CHAT=OFF` 跳过这两个依赖。关闭 `LUMEN_TOKENIZER` 也会关闭聊天功能。关闭聊天功能时只构建原有的 `lumen` 命令行程序。
+聊天模板依赖 [ochafik/minja](https://github.com/ochafik/minja) 和 [nlohmann/json](https://github.com/nlohmann/json)，版本由 Git 子模块固定。新克隆可使用 `git clone --recurse-submodules`，已有工作区运行下方第一条命令。离线构建前需先准备好子模块。可配置 `-DLUMEN_CHAT=OFF` 跳过这两个依赖。关闭 `LUMEN_TOKENIZER` 也会关闭聊天功能。关闭聊天功能后仍可构建 `lumen` 和 `lumen-bench`。
 
 默认启用文本功能，需安装 ICU 开发库（`uc`、`i18n`）。在 Ubuntu 上可使用 `libicu-dev` 和 `libgtest-dev`。配置时追加 `-DLUMEN_TOKENIZER=OFF` 即可省去 ICU 依赖，仍可检查文件、按 ID 提取嵌入、跟踪解码层、执行投影和按 ID 生成。
 
@@ -222,6 +222,32 @@ int main(int argc, char** argv) {
 
 `ChatOptions::add_generation_prompt` 默认开启。需要单独渲染已有历史时可设为 `false`。使用 `ChatTemplate{source}` 直接解析 Jinja 源码时没有 GGUF 词表，调用者负责检查消息中的特殊标记。Minja 支持部分 Jinja 语法。
 
+### M3.2 实验：用 lumen-bench 测量 CPU 推理
+
+使用 Release 构建。第一条基准命令显式给出默认参数，第二条增加线程数，记录各阶段耗时并保存 JSON。将模型路径换成对应的 F16 文件即可对比两种权重。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target lumen-bench --parallel
+model=Qwen3.5-0.8B-BF16.gguf
+./build/lumen-bench -m "$model" -p 8 -n 4 -t 1 -w 1 -r 3
+./build/lumen-bench -m "$model" -p 8 -n 4 -t 8 -w 1 -r 3 --profile -o json > bench.json
+```
+
+- `-p` 个输入 ID 从 0 开始，按词表大小循环。贪心生成固定的 `-n` 个 token，遇到 EOS 也继续。两者之和不能超过模型上下文长度。计时排除分词、模板、终端输出和每轮开始前的状态重置。
+- `-t` 设置矩阵按行并行的线程数。CMake 自动检测 OpenMP，缺少 OpenMP 时仅支持 `-t 1`。用 `--help` 查看本机上限。比较线程数时需保持模型、输入与生成长度、预热次数和 `--profile` 开关一致。
+- `-w` 轮预热后测量 `-r` 轮。每轮重新计算速率，再报告均值和样本标准差。单轮标准差记为 0。程序核对每轮测量的输出 ID，JSON 中的 `output_ids` 保留完整结果。
+
+| 指标 | 计时范围 |
+| --- | --- |
+| `load_ms`、`peak_rss_mib` | 加载只测一次，包含首次创建序列和读取解码层。峰值常驻内存覆盖整个进程，包括预热。Linux 和 macOS 可用，无法获取时 JSON 返回 `null` |
+| `prefill_ms`、`prefill_tokens_per_s` | 逐个处理输入 token，截止到最后一个输入的主干计算结束。`-n 0` 可单独测预填充 |
+| `ttft_ms`、`total_ms` | 都从预填充开始，分别截止到选出首个和最后一个生成 token，不含加载时间 |
+| `decode_ms`、`decode_tokens_per_s`、`tpot_ms` | 从首 token 到末 token 的 `n - 1` 个间隔。TPOT 为每个间隔的平均毫秒数。`n < 2` 时省略这三项 |
+| `decode_forward_ms`、`logits_ms`、`sampling_ms` | 分别为首 token 之后的主干计算、全部输出的归一化与词表投影（含分块读取）、全部贪心采样的累计时间 |
+
+`--profile` 额外统计预填充和解码期间的嵌入、注意力投影、DeltaNet、全注意力和 FFN 耗时。这些时间已包含在主干计算中，不能与总耗时相加。分阶段计时会引入额外开销，测整体吞吐时建议关闭。
+
 ### 0.8B 半精度权重与对照测试
 
 [WeightReader](src/io/weight_reader.cpp) 读取每个张量的类型。GGUF 的 `f16` 表示 IEEE FP16。两种 16 位格式都按最多 16,384 个元素分块转换到 FP32，F32 张量直接读取。嵌入、解码层和输出投影共用这条路径。CPU 运算与 KV 缓存仍使用 FP32，内存预算应按展开后的大小计算。
@@ -365,6 +391,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M2 · 前四层（已完成） | CPU FP32 参考算子、两类注意力、残差和 FFN、逐层跟踪 | 用固定 token 序列核对第 0 至 3 层输出、卷积历史、递推矩阵和 KV。重复清空状态可复现 |
 | M3 · v0.1（已完成） | 0.8B 全模型、单请求生成、贪心采样、停止条件 | 对同一 GGUF 和固定输入逐步比较 logits。覆盖首 token、连续生成、EOS、长度上限和上下文越界 |
 | M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮流式 `lumen-cli`、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
+| M3.2 · CPU 性能基准（已完成） | `lumen-bench`、预热与重复测量、分阶段计时、表格和 JSON 报告 | 验证统计公式、重置与边界条件。对照两种半精度权重下单线程、多线程与普通生成的输出 ID |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
 | M5 · 量化与模型适配 | 先支持 Q8_0，再按真实 Q4_K_M 文件补齐 Q4_K、Q5_K、Q6_K 等混合编码，逐步验证到 9B | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果。9B 在容量足够的 CPU 或单卡环境验收 |
 | M6 · 多请求教学 | 批量生成、连续批处理、分块调度、分页 KV、请求取消与回收 | 交错请求与各自独立执行结果一致。中止、重置、资源不足和重复使用槽位均无状态串扰或泄漏 |

@@ -5,6 +5,8 @@ add_library(gguf_sample STATIC gguf_sample.cpp)
 target_compile_features(gguf_sample PUBLIC cxx_std_20)
 
 add_executable(lumen_tests
+    benchmark_test.cpp
+    "${PROJECT_SOURCE_DIR}/bench/benchmark.cpp"
     qwen35_test.cpp
     weight_reader_test.cpp
     cpu_model_test.cpp
@@ -14,7 +16,7 @@ add_executable(lumen_tests
     decoder_test.cpp
     full_attention_test.cpp
     cpu_ops_test.cpp)
-target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_include_directories(lumen_tests PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/bench")
 target_link_libraries(lumen_tests PRIVATE lumen_core ggufpp::ggufpp gguf_sample GTest::gtest_main)
 if(LUMEN_TOKENIZER)
     target_sources(lumen_tests PRIVATE byte_bpe_test.cpp tokenizer_test.cpp)
@@ -31,6 +33,10 @@ add_executable(lumen_fixtures fixtures.cpp)
 target_link_libraries(lumen_fixtures PRIVATE gguf_sample)
 add_test(NAME make_fixtures COMMAND lumen_fixtures)
 set_tests_properties(make_fixtures PROPERTIES FIXTURES_SETUP models LABELS cli)
+
+add_test(NAME benchmark_cli COMMAND ${CMAKE_COMMAND}
+    "-DCLI=$<TARGET_FILE:lumen-bench>" -P "${CMAKE_CURRENT_SOURCE_DIR}/bench.cmake")
+set_tests_properties(benchmark_cli PROPERTIES FIXTURES_REQUIRED models LABELS cli)
 
 # Check both the exit code and the diagnostic, including failure cases.
 function(cli_test name status expected)
