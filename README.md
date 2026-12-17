@@ -375,7 +375,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | 递推矩阵 | 18 层 × 16 个 V 头 × 128 × 128 × 4 字节 | 18 MiB |
 | 卷积历史 | 18 层 × 3 步 × 6144 通道 × 4 字节 | 约 1.27 MiB |
 
-因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。CPU 参考版使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配还受容器容量影响。具备 CUDA 环境后，首轮实验用 0.8B、单请求、4096 个位置验证估算与实测差异。
+因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。CPU 参考版使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配还受容器容量影响。M4.2 首轮整模实验用 0.8B、单请求、4096 个位置验证估算与实测差异。
 
 ## 模块与所有权
 
@@ -390,7 +390,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | `src/core/` | `Buffer` 拥有内存，`TensorView` 借用数据并记录形状、布局、类型和设备。只实现模型用到的操作 |
 | `src/models/qwen35/` | 将 GGUF 映射为 `ModelConfig` 和只读 `Weights`，用普通 C++ 函数表达解码层和前向流程 |
 | `src/backends/cpu/`、`src/backends/cuda/` | 共享算子语义和形状约定。CPU 保留朴素参考实现，CUDA 用 cuBLAS 做矩阵乘，自写关键教学算子 |
-| `src/runtime/` | `Engine` 持有 `Backend`，每个请求独占一个 `BackendSequence`。CPU 序列管理位置、KV、卷积和递推状态 |
+| `src/runtime/` | `Engine` 持有 `Backend`，每个请求独占一个 `BackendSequence`。序列管理位置、KV、卷积和递推状态。[采样模块](src/runtime/sampler.cpp)根据后端返回的 logits 选择下一个 ID |
 | `tests/`、`examples/`、`bench/` | 小张量单测、真实模型对照、逐层跟踪示例和分阶段性能测量 |
 
 遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)。文件、内存、CUDA stream 和 cuBLAS handle 用 RAII 管理，优先值语义和独占所有权。主机连续区间用 `std::span`，设备视图禁止主机解引用。显式传递请求状态，避免全局可变上下文。每个算子写明维度顺序、累加精度、是否允许原地修改。错误应给出层号、张量名、预期值和实际值。
@@ -437,7 +437,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.1 · 聊天模板（已完成） | GGUF 模板渲染、单轮 `chat` 命令、多轮流式 `lumen-cli`、思考模式控制 | 对照 Jinja2 渲染字节与官方分词器 ID，验证特殊标记和真实模型 EOS |
 | M3.2 · CPU 性能基准（已完成） | `lumen-bench`、预热与重复测量、分阶段计时、表格和 JSON 报告 | 验证统计公式、重置与边界条件。对照两种半精度权重下单线程、多线程与普通生成的输出 ID |
 | M3.3 · 后端抽象（已完成） | 可注入的 `Backend`、独立请求序列、`lumen::runtime` 和外部 CMake 示例 | 不依赖 GGUF 即可运行自定义后端。对照默认与显式 CPU 入口，验证预填充、取消、流式回调和错误恢复 |
-| M3.4 · 采样系统 | Greedy、Temperature、Top-K、Top-P、Min-P、重复惩罚、随机种子 | 手算候选分布，检查固定种子复现和默认贪心回归 |
+| M3.4 · 采样系统（进行中） | 已分离[贪心采样](include/lumen/sampler.hpp)。接下来实现 Temperature、Top-K、Top-P、随机种子，再补充 Min-P 和重复惩罚 | 手算候选分布，检查固定种子复现和默认贪心回归 |
 | M3.5 · 会话管理 | 跨轮序列、前缀核对、上下文与取消恢复 | 与完整重放对照，核对 KV、卷积历史和递推状态的一致性 |
 | M3.6 · 正确性评估 | 固定历史和参考版本，逐步比较不同后端与精度 | 报告误差、首个差异位置与候选 ID，验证异常可检出 |
 | M4 · 单卡 CUDA | 权重与状态常驻显存，CUDA 算子、cuBLAS、分块 prefill | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |

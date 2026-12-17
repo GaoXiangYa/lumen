@@ -1,6 +1,6 @@
 #include "benchmark.hpp"
 
-#include <lumen/engine.hpp>
+#include <lumen/sampler.hpp>
 
 #include <chrono>
 #include <cmath>

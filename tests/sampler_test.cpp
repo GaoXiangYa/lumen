@@ -1,4 +1,4 @@
-#include <lumen/engine.hpp>
+#include <lumen/sampler.hpp>
 
 #include <gtest/gtest.h>
 

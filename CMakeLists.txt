@@ -32,7 +32,9 @@ endif()
 
 # An embedding application can supply its own backend and skip all model dependencies.
 option(LUMEN_RUNTIME_ONLY "Build only the backend-neutral generation runtime" OFF)
-add_library(lumen_runtime STATIC src/runtime/engine.cpp)
+add_library(lumen_runtime STATIC
+    src/runtime/engine.cpp
+    src/runtime/sampler.cpp)
 add_library(lumen::runtime ALIAS lumen_runtime)
 target_compile_features(lumen_runtime PUBLIC cxx_std_20)
 target_include_directories(lumen_runtime PUBLIC include)

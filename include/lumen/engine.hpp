@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backend.hpp"
+#include "sampler.hpp"
 
 #include <filesystem>
 #include <functional>
@@ -27,9 +28,6 @@ struct GenerationResult {
     StopReason stop_reason;
     std::size_t position;
 };
-
-// Scores must be finite. Equal maxima prefer the lowest token ID.
-[[nodiscard]] auto greedy_sample(std::span<const float> logits) -> TokenId;
 
 // One fresh sequence per request. Calls share model weights and must be serial.
 class Engine {
