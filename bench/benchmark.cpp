@@ -1,4 +1,5 @@
 #include "benchmark.hpp"
+#include "scheduled.hpp"
 
 #include <lumen/sampler.hpp>
 #ifdef LUMEN_CUDA
@@ -84,6 +85,20 @@ auto summarize(const Options& options, std::span<const Sample> runs) -> std::vec
         }
         metrics.push_back({name, mean, count > 1 ? std::sqrt(m2 / (count - 1)) : 0});
     };
+    if (options.requests) {
+        add("queue_ms", [](const Sample& s) { return s.queue_ms; });
+        if (runs.front().first_tokens)
+            add("ttft_ms", [](const Sample& s) { return s.ttft_ms; });
+        if (runs.front().intervals)
+            add("itl_ms", [](const Sample& s) { return s.itl_ms; });
+        add("requests_per_s", [&](const Sample& s) {
+            return 1000.0 * static_cast<double>(options.requests) / s.total_ms;
+        });
+        add("output_tokens_per_s",
+            [](const Sample& s) { return 1000.0 * static_cast<double>(s.tokens) / s.total_ms; });
+        add("total_ms", [](const Sample& s) { return s.total_ms; });
+        return metrics;
+    }
     add("prefill_ms", [](const Sample& s) { return s.prefill_ms; });
     add("prefill_tokens_per_s", [&](const Sample& s) {
         return 1000.0 * static_cast<double>(options.prompt) / s.prefill_ms;
@@ -136,6 +151,14 @@ auto run(const std::filesystem::path& path, const Options& options) -> Report {
     if (options.prompt > info.max_context || options.generate > info.max_context - options.prompt)
         throw std::length_error("prompt plus generation exceeds context limit " +
                                 std::to_string(info.max_context));
+    if (options.requests) {
+        const auto layers =
+#ifdef LUMEN_CUDA
+            options.use_cuda ? cuda_layer_count(*model) :
+#endif
+                             dynamic_cast<CpuModel&>(*model).start_sequence().layer_count();
+        return run_scheduled(std::move(model), options, layers, ms(Clock::now() - start));
+    }
     auto sequence = model->create_sequence();
     const auto load_ms = ms(Clock::now() - start);
     std::vector<TokenId> prompt(options.prompt);

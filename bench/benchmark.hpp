@@ -1,6 +1,7 @@
 #pragma once
 
 #include <lumen/cpu_model.hpp>
+#include <lumen/engine.hpp>
 
 #include <span>
 #include <string_view>
@@ -16,12 +17,18 @@ struct Options {
     int threads = 1;
     bool profile = false;
     bool use_cuda = false;
+    std::size_t requests{}; // Zero selects the original single-sequence microbenchmark.
+    SchedulerOptions scheduler{};
+    bool mixed = false;
+    bool trace = false;
 };
 
 struct Sample {
     double prefill_ms{}, ttft_ms{}, total_ms{};
     double decode_forward_ms{}, logits_ms{}, sampling_ms{};
     CpuProfile profile{};
+    double queue_ms{}, itl_ms{};
+    std::size_t tokens{}, first_tokens{}, intervals{};
 };
 
 struct Metric {
@@ -34,6 +41,9 @@ struct Report {
     double load_ms;
     std::vector<TokenId> output;
     std::vector<Metric> metrics;
+    std::vector<std::vector<TokenId>> requests{};
+    std::vector<std::vector<RequestOutput>> trace{};
+    std::size_t max_decode_batch{};
 };
 
 [[nodiscard]] auto summarize(const Options& options,

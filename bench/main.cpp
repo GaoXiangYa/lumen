@@ -26,6 +26,13 @@ constexpr std::string_view help =
     "  -r, --repetitions N    Measured runs (default 3)\n"
     "  -w, --warmup N         Discarded warmup runs (default 1)\n"
     "      --profile          Include decoder stage timings\n"
+    "      --num-requests N   Schedule N greedy requests, respecting EOS (-n > 0)\n"
+    "      --batch-size N     Maximum active sequences (default 4)\n"
+    "      --max-batched-tokens N  Forwarded positions per round (default 128)\n"
+    "      --prefill-chunk N  Per-request prefill budget (default 32)\n"
+    "      --mixed            Alternate full and quarter-length prompts\n"
+    "      --no-batch-decode  Run scheduled decodes individually\n"
+    "      --trace-schedule   Print first measured schedule to stderr\n"
     "  -o, --output FORMAT    table (default) or json\n"
     "Use -n 0 for prefill only. Decode and TPOT require at least two generated tokens.\n";
 
@@ -51,8 +58,19 @@ auto parse(int argc, char** argv) -> Arguments {
     Arguments args;
     lumen::cli::DeviceArgs device;
     auto& options = args.options;
+    bool scheduling = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
+        if (flag == "--mixed" || flag == "--trace-schedule" || flag == "--no-batch-decode") {
+            scheduling = true;
+            if (flag == "--mixed")
+                options.mixed = true;
+            else if (flag == "--trace-schedule")
+                options.trace = true;
+            else
+                options.scheduler.batch_decode = false;
+            continue;
+        }
         if (flag == "--profile") {
             options.profile = true;
             continue;
@@ -67,6 +85,17 @@ auto parse(int argc, char** argv) -> Arguments {
         const std::string_view value = argv[i];
         if ((flag == "-m" || flag == "--model") && args.model.empty()) {
             args.model = value;
+        } else if (flag == "--num-requests") {
+            options.requests = number(flag, value);
+        } else if (flag == "--batch-size") {
+            scheduling = true;
+            options.scheduler.max_sequences = number(flag, value);
+        } else if (flag == "--max-batched-tokens") {
+            scheduling = true;
+            options.scheduler.max_batched_tokens = number(flag, value);
+        } else if (flag == "--prefill-chunk") {
+            scheduling = true;
+            options.scheduler.prefill_chunk = number(flag, value);
         } else if (flag == "--device") {
             device.set(value);
             options.use_cuda = device.is_cuda();
@@ -98,6 +127,10 @@ auto parse(int argc, char** argv) -> Arguments {
     if (args.model.empty()) {
         throw std::invalid_argument("missing GGUF path");
     }
+    if (scheduling && !options.requests)
+        throw std::invalid_argument("scheduler flags require --num-requests");
+    if (options.requests && (!options.generate || options.profile))
+        throw std::invalid_argument("--num-requests requires -n > 0 and excludes --profile");
     if (options.use_cuda && (options.threads != 1 || options.profile))
         throw std::invalid_argument("CPU threads and --profile require --device cpu");
     return args;
@@ -131,6 +164,11 @@ void table(const Arguments& args, const Report& report, std::optional<double> pe
     } else {
         std::cout << "n/a";
     }
+    if (o.requests)
+        std::cout << "\nrequests=" << o.requests << " batch_size=" << o.scheduler.max_sequences
+                  << " max_batched_tokens=" << o.scheduler.max_batched_tokens
+                  << " prefill_chunk=" << o.scheduler.prefill_chunk << " mixed=" << o.mixed
+                  << " max_decode_batch=" << report.max_decode_batch;
     if (!report.output.empty()) {
         std::cout << " first_id=" << report.output.front() << " last_id=" << report.output.back();
     }
@@ -177,11 +215,30 @@ void json(const Arguments& args, const Report& report, std::optional<double> pea
     } else {
         std::cout << "null";
     }
-    std::cout << R"(,"output_ids":[)";
-    for (std::size_t i = 0; i < report.output.size(); ++i) {
-        std::cout << (i ? "," : "") << report.output[i];
+    const auto ids = [](std::span<const lumen::TokenId> output) {
+        std::cout << '[';
+        for (std::size_t i = 0; i < output.size(); ++i)
+            std::cout << (i ? "," : "") << output[i];
+        std::cout << ']';
+    };
+    if (o.requests) {
+        std::cout << R"(,"num_requests":)" << o.requests << R"(,"batch_size":)"
+                  << o.scheduler.max_sequences << R"(,"max_batched_tokens":)"
+                  << o.scheduler.max_batched_tokens << R"(,"prefill_chunk":)"
+                  << o.scheduler.prefill_chunk << R"(,"batch_decode":)" << o.scheduler.batch_decode
+                  << R"(,"max_decode_batch":)" << report.max_decode_batch << R"(,"mixed":)"
+                  << o.mixed << R"(,"request_outputs":[)";
+        for (std::size_t i = 0; i < report.requests.size(); ++i) {
+            if (i)
+                std::cout << ',';
+            ids(report.requests[i]);
+        }
+        std::cout << ']';
+    } else {
+        std::cout << R"(,"output_ids":)";
+        ids(report.output);
     }
-    std::cout << R"(],"metrics":{)";
+    std::cout << R"(,"metrics":{)";
     bool first = true;
     for (const auto& metric : report.metrics) {
         std::cout << (first ? "" : ",") << '"' << metric.name << R"(":{"mean":)" << metric.mean
@@ -189,6 +246,37 @@ void json(const Arguments& args, const Report& report, std::optional<double> pea
         first = false;
     }
     std::cout << "}}\n";
+}
+
+void trace(const Report& report) {
+    for (std::size_t i = 0; i < report.trace.size(); ++i) {
+        for (const auto& event : report.trace[i]) {
+            std::cerr << "round=" << i + 1 << " id=" << event.id
+                      << " phase=" << (event.phase == lumen::Phase::prefill ? "prefill" : "decode")
+                      << " processed=" << event.processed << " position=" << event.position
+                      << " decode_batch=" << event.decode_batch_size;
+            if (event.token)
+                std::cerr << " token=" << *event.token;
+            if (event.stop_reason) {
+                using enum lumen::StopReason;
+                switch (*event.stop_reason) {
+                case eos:
+                    std::cerr << " stop=eos";
+                    break;
+                case context:
+                    std::cerr << " stop=context";
+                    break;
+                case max_new_tokens:
+                    std::cerr << " stop=max_new_tokens";
+                    break;
+                case cancelled:
+                    std::cerr << " stop=cancelled";
+                    break;
+                }
+            }
+            std::cerr << '\n';
+        }
+    }
 }
 } // namespace
 
@@ -210,6 +298,7 @@ auto main(int argc, char** argv) -> int {
     }
     try {
         const auto report = run(args.model, args.options);
+        trace(report);
         (args.json ? json : table)(args, report, peak_rss_mib());
     } catch (const std::exception& error) {
         std::cerr << "lumen-bench: " << args.model << ": " << error.what() << '\n';

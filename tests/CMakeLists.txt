@@ -7,6 +7,7 @@ add_executable(lumen_tests
     evaluation_test.cpp
     benchmark_test.cpp
     "${PROJECT_SOURCE_DIR}/bench/benchmark.cpp"
+    "${PROJECT_SOURCE_DIR}/bench/scheduled.cpp"
     qwen35_test.cpp
     weight_reader_test.cpp
     cpu_model_test.cpp
@@ -33,6 +34,10 @@ add_executable(lumen_fixtures fixtures.cpp)
 target_link_libraries(lumen_fixtures PRIVATE gguf_sample)
 add_test(NAME make_fixtures COMMAND lumen_fixtures)
 set_tests_properties(make_fixtures PROPERTIES FIXTURES_SETUP models LABELS cli)
+
+add_test(NAME schedule_example COMMAND lumen-schedule deep.gguf)
+set_tests_properties(schedule_example PROPERTIES FIXTURES_REQUIRED models LABELS cli
+    PASS_REGULAR_EXPRESSION "round=3 id=1 phase=prefill processed=0 position=6 cancelled.*id=3.*finished")
 
 add_test(NAME benchmark_cli COMMAND ${CMAKE_COMMAND}
     "-DCLI=$<TARGET_FILE:lumen-bench>" -P "${CMAKE_CURRENT_SOURCE_DIR}/bench.cmake")
@@ -151,6 +156,12 @@ if(TARGET lumen-eval)
 endif()
 
 if(LUMEN_CUDA)
+    add_test(NAME cuda_scheduled COMMAND lumen-bench deep.gguf --device cuda
+        --num-requests 4 --batch-size 2 --max-batched-tokens 4 --prefill-chunk 3
+        --mixed -p 8 -n 4 -w 0 -r 1 -o json)
+    set_tests_properties(cuda_scheduled PROPERTIES FIXTURES_REQUIRED models LABELS "cli;cuda"
+        PASS_REGULAR_EXPRESSION "\"max_decode_batch\":2.*output_tokens_per_s"
+        SKIP_REGULAR_EXPRESSION "no CUDA-capable device|CUDA driver version is insufficient")
     add_test(NAME cuda_benchmark COMMAND lumen-bench deep.gguf --device cuda -p 5 -n 3 -w 1 -r 2 -o json)
     set_tests_properties(cuda_benchmark PROPERTIES FIXTURES_REQUIRED models LABELS "cli;cuda"
         PASS_REGULAR_EXPRESSION "\"backend\":\"cuda\".*decode_tokens_per_s"

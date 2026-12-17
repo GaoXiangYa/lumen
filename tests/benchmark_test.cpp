@@ -52,6 +52,59 @@ TEST(Benchmark, OmitsUndefinedRatesAndOnlyReportsStagesOnRequest) {
     EXPECT_THROW((void)find(one, "tpot_ms"), std::runtime_error);
 }
 
+TEST(Benchmark, ScheduledRatesUseEmittedTokensAndSkipUndefinedIntervals) {
+    Options options;
+    options.requests = 4;
+    Sample sample{};
+    sample.queue_ms = 7;
+    sample.total_ms = 500;
+    sample.tokens = 2;
+    sample.first_tokens = 2;
+    sample.ttft_ms = 32;
+    const auto metrics = summarize(options, std::span{&sample, 1});
+    EXPECT_DOUBLE_EQ(find(metrics, "requests_per_s").mean, 8);
+    EXPECT_DOUBLE_EQ(find(metrics, "output_tokens_per_s").mean, 4);
+    EXPECT_DOUBLE_EQ(find(metrics, "ttft_ms").mean, 32);
+    EXPECT_THROW((void)find(metrics, "itl_ms"), std::runtime_error);
+}
+
+TEST(Benchmark, ScheduledCpuTraceMatchesIndependentGenerationAndRespectsBudget) {
+    const test::SampleFile file{test::Sample::deep_decoder};
+    Options options;
+    options.prompt = 8;
+    options.generate = 4;
+    options.requests = 5;
+    options.scheduler = {2, 4, 3};
+    options.mixed = true;
+    options.trace = true;
+    const auto report = run(file.path(), options);
+    EXPECT_EQ(report.max_decode_batch, 1U);
+    ASSERT_EQ(report.requests.size(), 5U);
+    ASSERT_FALSE(report.trace.empty());
+    std::size_t finished = 0;
+    for (const auto& round : report.trace) {
+        EXPECT_LE(round.size(), 2U);
+        std::size_t count = 0;
+        for (const auto& event : round) {
+            count += event.processed;
+            if (event.finished())
+                ++finished;
+        }
+        EXPECT_LE(count, 4U);
+    }
+    EXPECT_EQ(finished, options.requests);
+    Engine engine{file.path()};
+    GenerationOptions generation;
+    generation.max_new_tokens = 4;
+    for (std::size_t i = 0; i < report.requests.size(); ++i) {
+        std::vector<TokenId> ids(i % 2 ? 2 : 8);
+        for (std::size_t j = 0; j < ids.size(); ++j)
+            ids[j] = static_cast<TokenId>((i + j) % engine.backend_info().vocab_size);
+        EXPECT_EQ(report.requests[i], engine.generate(ids, generation).tokens);
+    }
+    EXPECT_GT(find(report.metrics, "requests_per_s").mean, 0);
+}
+
 TEST(Benchmark, UsesFixedWorkAndResetsAfterWarmup) {
     const test::SampleFile file{test::Sample::numeric};
     Options options;

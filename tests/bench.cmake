@@ -6,6 +6,7 @@ function(bench status pattern)
         message(FATAL_ERROR "Expected ${status} and '${pattern}', got ${code}\n${output}${error}")
     endif()
     set(report "${output}" PARENT_SCOPE)
+    set(error "${error}" PARENT_SCOPE)
 endfunction()
 
 bench(0 "prefill_tokens_per_s" -m numeric.gguf -p 2 -n 4 -r 2 -t 1 --profile)
@@ -46,3 +47,18 @@ bench(2 "nonnegative integer" numeric.gguf -w -1)
 bench(2 "nonnegative integer" numeric.gguf -n 3x)
 bench(2 "output must be" numeric.gguf -o xml)
 bench(2 "missing GGUF" -p 12)
+
+bench(0 "requests_per_s" deep.gguf --num-requests 4 --batch-size 2 --max-batched-tokens 4
+    --prefill-chunk 3 --mixed --trace-schedule --no-batch-decode -p 8 -n 4 -w 0 -r 1 -o json)
+string(JSON count LENGTH "${report}" request_outputs)
+string(JSON width GET "${report}" max_decode_batch)
+string(JSON rate GET "${report}" metrics output_tokens_per_s mean)
+if(NOT count EQUAL 4 OR NOT width EQUAL 1 OR NOT rate GREATER 0 OR
+        NOT error MATCHES "round=1 id=1 phase=prefill processed=3" OR
+        NOT error MATCHES "stop=max_new_tokens")
+    message(FATAL_ERROR "Invalid scheduled benchmark: ${report}\n${error}")
+endif()
+bench(2 "positive integer" deep.gguf --num-requests 0)
+bench(2 "require --num-requests" deep.gguf --batch-size 4)
+bench(2 "excludes --profile" deep.gguf --num-requests 2 --profile)
+bench(2 "requires -n > 0" deep.gguf --num-requests 2 -n 0)
