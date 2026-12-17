@@ -36,6 +36,18 @@ TEST(FullAttention, GroupsAdjacentQueriesAndSplitsPerHeadGates) {
     EXPECT_NEAR(state.keys[0], 1 / std::sqrt(2.5F + c.rms_epsilon), 1e-6F);
 }
 
+TEST(FullAttention, SeparatesPositionsAndKvHeadsAcrossCacheGrowth) {
+    const auto c = attention_config();
+    KvState state;
+    // Zero queries give both positions equal probability. Zero gates halve the mean.
+    const Vector qg(16), keys(4), norm(2, 1);
+    const Vector first{4, 8, 12, 16}, second{4, 12, 20, 28};
+    (void)full_attention(c, {qg, keys, first}, norm, norm, state);
+    const auto out = full_attention(c, {qg, keys, second}, norm, norm, state);
+    EXPECT_EQ(out, (Vector{2, 5, 2, 5, 8, 11, 8, 11}));
+    EXPECT_EQ(state.values, (Vector{4, 8, 12, 16, 4, 12, 20, 28}));
+}
+
 TEST(FullAttention, ReadsRotatedHistoryAndIncludesCurrentToken) {
     auto c = attention_config();
     c.query_heads = c.kv_heads = 1;
