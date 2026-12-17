@@ -3,6 +3,8 @@
 #include "token.hpp"
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -12,6 +14,7 @@ struct SamplingOptions {
     double temperature = 0; // Zero selects the maximum without drawing a random number.
     std::size_t top_k = 0;  // Zero keeps the entire vocabulary.
     double top_p = 1;
+    std::optional<std::uint64_t> seed{}; // Empty uses fresh entropy for stochastic sampling.
 
     void validate() const;
 };

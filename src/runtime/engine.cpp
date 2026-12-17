@@ -1,5 +1,7 @@
 #include <lumen/engine.hpp>
 
+#include "request_sampler.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -39,6 +41,7 @@ auto Engine::generate(std::span<const TokenId> prompt,
         }
     }
 
+    RequestSampler sampler{options.sampling};
     const auto remaining = context - prompt.size();
     const auto limit = std::min(options.max_new_tokens, remaining);
     const auto reason =
@@ -90,7 +93,7 @@ auto Engine::generate(std::span<const TokenId> prompt,
         if (cancelled()) {
             break;
         }
-        const auto id = greedy_sample(logits);
+        const auto id = sampler.sample(logits);
         if (options.on_logits) {
             options.on_logits(position, logits);
         }

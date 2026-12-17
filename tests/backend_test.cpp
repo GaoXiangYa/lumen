@@ -12,6 +12,7 @@ namespace {
 struct Calls {
     int created{}, destroyed{}, prefills{};
     std::vector<TokenId> steps;
+    bool uniform = false;
     bool short_logits = false;
     bool skip_prefill = false;
     bool fail_step = false;
@@ -36,6 +37,9 @@ class TestSequence final : public BackendSequence {
         }
     }
     auto logits() const -> std::vector<float> override {
+        if (calls_.uniform) {
+            return {0.F, 0.F, 0.F};
+        }
         if (calls_.short_logits) {
             return {1.F};
         }
@@ -134,6 +138,65 @@ TEST(Backend, ValidatesRequestsBeforeAllocatingASequence) {
     EXPECT_THROW((void)engine.generate(prompt, options), std::invalid_argument);
     options.context = prompt.size();
     EXPECT_EQ(engine.generate(prompt, options).stop_reason, StopReason::context);
+    EXPECT_EQ(calls.created, 0);
+}
+
+TEST(Backend, ReplaysSeededRequestsAfterInterleavingAndCancellation) {
+    Calls calls;
+    calls.uniform = true;
+    auto backend = std::make_unique<TestBackend>(calls);
+    backend->metadata.eos_id.reset();
+    Engine engine{std::move(backend)};
+    GenerationOptions options;
+    options.sampling = {1, 0, 1, 42};
+    options.max_new_tokens = 6;
+    // Equal thirds and seed 42 draw 0.755..., 0.639..., 0.752..., ...
+    const std::vector<TokenId> expected{2, 1, 2, 0, 2, 0};
+    EXPECT_EQ(engine.generate(prompt, options).tokens, expected);
+    auto other = options;
+    other.sampling.seed = 0;
+    EXPECT_NE(engine.generate(prompt, other).tokens, expected);
+    EXPECT_EQ(engine.generate(prompt).tokens, (std::vector<TokenId>(6, 0)));
+
+    std::vector<TokenId> emitted;
+    auto cancelled = options;
+    cancelled.should_stop = [&] { return emitted.size() == 2; };
+    cancelled.on_token = [&](TokenId id) { emitted.push_back(id); };
+    const auto partial = engine.generate(prompt, cancelled);
+    EXPECT_EQ(partial.stop_reason, StopReason::cancelled);
+    EXPECT_EQ(partial.tokens, (std::vector<TokenId>{2, 1}));
+    EXPECT_EQ(emitted, partial.tokens);
+    EXPECT_EQ(engine.generate(prompt, options).tokens, expected);
+}
+
+TEST(Backend, StochasticEosIsObservedButNeverEmittedOrFedBack) {
+    Calls calls;
+    calls.uniform = true;
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    GenerationOptions options;
+    options.sampling = {1, 0, 1, 42};
+    int decisions = 0;
+    options.on_logits = [&](auto position, auto scores) {
+        ++decisions;
+        EXPECT_EQ(position, prompt.size());
+        EXPECT_EQ(std::vector<float>(scores.begin(), scores.end()), (std::vector<float>{0, 0, 0}));
+    };
+    options.on_token = [](TokenId) { FAIL() << "EOS must not be emitted"; };
+    const auto result = engine.generate(prompt, options);
+    EXPECT_TRUE(result.tokens.empty());
+    EXPECT_EQ(result.stop_reason, StopReason::eos);
+    EXPECT_EQ(decisions, 1);
+    EXPECT_EQ(calls.steps, (std::vector<TokenId>{0, 1}));
+}
+
+TEST(Backend, ValidatesSamplingEvenWithoutGenerationBudget) {
+    Calls calls;
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    GenerationOptions options;
+    options.sampling.top_p = 0;
+    EXPECT_THROW((void)engine.generate(prompt, options), std::invalid_argument);
+    options.max_new_tokens = 0;
+    EXPECT_THROW((void)engine.generate(prompt, options), std::invalid_argument);
     EXPECT_EQ(calls.created, 0);
 }
 

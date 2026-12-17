@@ -21,6 +21,7 @@ struct GenerationOptions {
     std::function<void(TokenId)> on_token;
     // Polled between steps, including prefill. Cancellation returns any tokens already emitted.
     std::function<bool()> should_stop;
+    SamplingOptions sampling{};
 };
 
 struct GenerationResult {

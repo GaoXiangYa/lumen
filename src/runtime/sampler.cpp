@@ -1,5 +1,7 @@
 #include <lumen/sampler.hpp>
 
+#include "request_sampler.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -101,6 +103,37 @@ auto sampling_distribution(std::span<const float> logits,
         candidate.probability /= total;
     }
     return candidates;
+}
+
+RequestSampler::RequestSampler(const SamplingOptions& options) : options_{options} {
+    options_.validate();
+}
+
+auto RequestSampler::sample(std::span<const float> logits) -> TokenId {
+    if (options_.temperature == 0) {
+        return greedy_sample(logits);
+    }
+
+    const auto candidates = sampling_distribution(logits, options_);
+    if (!random_) {
+        random_.emplace(options_.seed ? *options_.seed : std::random_device{}());
+    }
+    // Map the high 53 bits to [0, 1). This fixes the draw convention across
+    // standard libraries and uses exactly one engine output per decision.
+    const auto draw = static_cast<double>((*random_)() >> 11) * 0x1.0p-53;
+    double cumulative = 0;
+    TokenId last_positive = candidates.front().id;
+    for (const auto& candidate : candidates) {
+        if (candidate.probability > 0) {
+            last_positive = candidate.id;
+        }
+        cumulative += candidate.probability;
+        if (draw < cumulative) {
+            return candidate.id;
+        }
+    }
+    // Roundoff can leave the sum just below one. Never select a zero-mass tail.
+    return last_positive;
 }
 
 } // namespace lumen
