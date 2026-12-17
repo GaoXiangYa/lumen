@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cache.hpp"
 #include "token.hpp"
 
 #include <cstddef>
@@ -53,6 +54,10 @@ class Backend {
     [[nodiscard]] virtual auto info() const -> BackendInfo = 0;
     // Each call creates an independent, empty sequence.
     [[nodiscard]] virtual auto create_sequence() -> std::unique_ptr<BackendSequence> = 0;
+
+    [[nodiscard]] virtual auto cache_stats() const -> CacheStats { return {}; }
+    // Drop saved prefixes and idle buffers. Active sequences remain valid.
+    virtual void clear_cache() {}
 
     // Opt in by advertising capacity > 1. Each row advances a distinct
     // sequence of this model by one position. On failure discard all rows.

@@ -36,6 +36,54 @@ class TraceBackend final : public Backend {
     CpuModel& model_;
 };
 
+TEST(CpuSequence, PagedKvMatchesSinglePageAndRecyclesSlotsAfterReset) {
+    const SampleFile file{Sample::deep_decoder};
+    CpuModel model{file.path(), 1, {.page_tokens = 3}};
+    auto sequence = model.start_sequence();
+    auto replay = CpuModel{file.path()}.start_sequence();
+    for (const auto id : {0U, 1U, 2U, 2U, 0U, 1U, 0U}) {
+        sequence.step(id);
+        replay.step(id);
+        for (std::size_t i = 0; i < sequence.layer_count(); ++i)
+            expect_same_layer(sequence.layer(i), replay.layer(i));
+    }
+    EXPECT_EQ(model.cache_stats().used_pages, 3U);
+    EXPECT_EQ(model.cache_stats().used_slots, 1U);
+    sequence.reset();
+    EXPECT_EQ(model.cache_stats().used_pages, 0U);
+    EXPECT_EQ(model.cache_stats().used_slots, 0U);
+    sequence.step(2);
+    replay.reset();
+    replay.step(2);
+    EXPECT_EQ(sequence.logits(), replay.logits());
+    EXPECT_EQ(model.cache_stats().slot_reuses, 1U);
+    EXPECT_EQ(model.cache_stats().page_reuses, 1U);
+    model.clear_cache();
+    EXPECT_EQ(sequence.logits(), replay.logits());
+    sequence.reset();
+    model.clear_cache();
+    EXPECT_EQ(model.cache_stats().reserved_bytes, 0U);
+}
+
+TEST(CpuSequence, RefusesGrowthBeforeModifyingRecurrentState) {
+    const SampleFile file{Sample::deep_decoder};
+    const auto layout = CpuModel{file.path(), 1, {.page_tokens = 2}}.cache_stats();
+    CpuModel model{
+        file.path(), 1, {.page_tokens = 2, .max_bytes = layout.slot_bytes + layout.page_bytes}};
+    auto s = model.start_sequence();
+    s.step(0);
+    s.step(1);
+    const auto expected = s.logits();
+    EXPECT_THROW(s.step(2), CacheExhausted);
+    EXPECT_EQ(s.position(), 2U);
+    EXPECT_EQ(s.logits(), expected);
+    s.reset();
+    auto other = model.start_sequence();
+    other.step(0);
+    other.step(1);
+    EXPECT_EQ(other.logits(), expected);
+}
+
 TEST(CpuSequence, SessionMatchesFullReplayAtEveryLayerAfterReuseAndEdits) {
     const SampleFile sample{Sample::deep_decoder};
     CpuModel model{sample.path()};

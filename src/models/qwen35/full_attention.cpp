@@ -7,7 +7,7 @@
 namespace lumen::qwen35 {
 
 auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, cpu::Input k_norm,
-                    KvState& state) -> cpu::Vector {
+                    KvState& state, const CpuKvPages* pages) -> cpu::Vector {
     const std::size_t dim = c.head_dim;
     const auto width = c.kv_heads * dim;
     if (!width || !c.query_heads || c.query_heads % c.kv_heads != 0 ||
@@ -16,7 +16,7 @@ auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, 
         state.keys.size() != state.values.size() || state.keys.size() % width != 0) {
         throw std::invalid_argument("invalid full attention input or KV shape");
     }
-    const auto position = state.keys.size() / width;
+    const auto position = pages ? pages->position : state.keys.size() / width;
     if (position >= c.max_context) {
         throw std::length_error("full attention context exhausted");
     }
@@ -28,13 +28,20 @@ auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, 
         cpu::rms_norm(key, k_norm, c.rms_epsilon);
         cpu::rope(key, c.rotary_dim, position, c.rope_base);
     }
-    state.keys.insert(state.keys.end(), keys.begin(), keys.end());
-    state.values.insert(state.values.end(), x.value.begin(), x.value.end());
-
-    // Append first: insert may reallocate either cache and invalidate earlier views.
-    const Shape cache{position + 1, c.kv_heads, dim};
-    const TensorView<const float> key_cache{cpu::Input{state.keys}, cache};
-    const TensorView<const float> value_cache{cpu::Input{state.values}, cache};
+    if (pages) {
+        std::ranges::copy(keys, pages->row(position, 0).begin());
+        std::ranges::copy(x.value, pages->row(position, 1).begin());
+    } else {
+        // Keep the contiguous operator as a standalone numerical reference.
+        state.keys.insert(state.keys.end(), keys.begin(), keys.end());
+        state.values.insert(state.values.end(), x.value.begin(), x.value.end());
+    }
+    const auto read_head = [&](std::size_t t, std::size_t plane, std::size_t head) {
+        const cpu::Input row =
+            pages ? cpu::Input{pages->row(t, plane)}
+                  : cpu::Input{plane ? state.values : state.keys}.subspan(t * width, width);
+        return row.subspan(head * dim, dim);
+    };
     const TensorView<const float> query_gate{x.query_gate, {c.query_heads, 2, dim}};
 
     const float scale = 1 / std::sqrt(static_cast<float>(dim));
@@ -52,13 +59,13 @@ auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, 
         // GQA shares each KV head across a consecutive group of query heads.
         const auto kv_head = h / (c.query_heads / c.kv_heads);
         for (std::size_t t = 0; t <= position; ++t) {
-            const auto key = key_cache.slice(t, kv_head).span();
+            const auto key = read_head(t, 0, kv_head);
             scores[t] = scale * std::inner_product(query.begin(), query.end(), key.begin(), 0.F);
         }
         cpu::softmax(scores);
         auto head = heads.slice(h).span();
         for (std::size_t t = 0; t <= position; ++t) {
-            const auto value = value_cache.slice(t, kv_head).span();
+            const auto value = read_head(t, 1, kv_head);
             for (std::size_t j = 0; j < dim; ++j) {
                 head[j] += scores[t] * value[j];
             }

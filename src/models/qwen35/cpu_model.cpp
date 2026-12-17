@@ -2,6 +2,7 @@
 
 #include "backends/cpu/output_projection.hpp"
 #include "backends/cpu/profile.hpp"
+#include "cache.hpp"
 #include "decoder.hpp"
 #include "io/weight_reader.hpp"
 #include "model.hpp"
@@ -14,10 +15,27 @@
 
 namespace lumen {
 
+namespace {
+struct CpuSlot {
+    std::vector<qwen35::LayerState> layers;
+    explicit CpuSlot(const qwen35::ModelConfig& config) : layers(config.layers.size()) {}
+    void clear() {
+        for (auto& layer : layers) {
+            // resize() in delta_net will zero the contents while reusing capacity.
+            layer.delta.history.clear();
+            layer.delta.memory.clear();
+            layer.hidden.clear();
+        }
+    }
+};
+using CpuCache = qwen35::CachePool<Tensor<float>, CpuSlot>;
+} // namespace
+
 struct CpuModel::Impl {
     int threads;
     WeightReader weights;
     qwen35::ModelConfig config;
+    CpuCache cache;
     std::vector<qwen35::DecoderLayer> layers;
     cpu::Vector output_norm;
     std::optional<cpu::OutputProjection> output;
@@ -32,8 +50,9 @@ struct CpuModel::Impl {
         weights.read("token_embd.weight", std::uint64_t{id} * config.hidden, row);
     }
 
-    Impl(const std::filesystem::path& path, int workers)
-        : threads{workers}, weights{path}, config{qwen35::read_config(weights.document())} {
+    Impl(const std::filesystem::path& path, int workers, CacheOptions limits)
+        : threads{workers}, weights{path}, config{qwen35::read_config(weights.document())},
+          cache{config, limits} {
         eos = qwen35::validate_model(weights.document(), config);
     }
 };
@@ -46,11 +65,11 @@ auto CpuModel::max_threads() noexcept -> int {
 #endif
 }
 
-CpuModel::CpuModel(const std::filesystem::path& path, int threads) {
+CpuModel::CpuModel(const std::filesystem::path& path, int threads, CacheOptions cache) {
     if (threads < 1 || threads > max_threads()) {
         throw std::invalid_argument("CPU threads: expected 1.." + std::to_string(max_threads()));
     }
-    impl_ = std::make_shared<Impl>(path, threads);
+    impl_ = std::make_shared<Impl>(path, threads, cache);
 }
 CpuModel::~CpuModel() = default;
 CpuModel::CpuModel(CpuModel&&) noexcept = default;
@@ -63,6 +82,9 @@ auto CpuModel::info() const -> BackendInfo {
 auto CpuModel::create_sequence() -> std::unique_ptr<BackendSequence> {
     return std::make_unique<CpuSequence>(start_sequence());
 }
+
+auto CpuModel::cache_stats() const -> CacheStats { return impl_->cache.stats(); }
+void CpuModel::clear_cache() { impl_->cache.trim(); }
 
 auto CpuModel::hidden_size() const -> std::size_t { return impl_->config.hidden; }
 auto CpuModel::vocab_size() const -> std::size_t { return impl_->config.vocab; }
@@ -124,11 +146,27 @@ auto CpuModel::start_sequence(std::optional<std::size_t> layer_limit) -> CpuSequ
 
 struct CpuSequence::Impl {
     std::shared_ptr<CpuModel::Impl> model;
-    std::vector<qwen35::LayerState> states;
+    std::shared_ptr<CpuSlot> slot;
+    CpuCache::Pages pages;
+    // Only diagnostics need a contiguous copy of paged KV.
+    mutable std::vector<qwen35::KvState> traces;
     std::size_t position = 0;
 
     Impl(std::shared_ptr<CpuModel::Impl> owner, std::size_t count)
-        : model{std::move(owner)}, states(count) {}
+        : model{std::move(owner)}, traces(count) {}
+
+    auto view(std::size_t layer) const -> qwen35::CpuKvPages {
+        const auto& layout = model->cache.layout;
+        return {pages, layout.tokens, layout.index[layer], position};
+    }
+
+    void reserve() {
+        if (!slot) {
+            slot = model->cache.slot(model->config);
+            slot->clear();
+        }
+        model->cache.reserve(pages, position + 1);
+    }
 };
 
 CpuSequence::CpuSequence(std::shared_ptr<CpuModel::Impl> model, std::size_t count)
@@ -138,17 +176,33 @@ CpuSequence::CpuSequence(CpuSequence&&) noexcept = default;
 auto CpuSequence::operator=(CpuSequence&&) noexcept -> CpuSequence& = default;
 
 auto CpuSequence::position() const -> std::size_t { return impl_->position; }
-auto CpuSequence::layer_count() const -> std::size_t { return impl_->states.size(); }
+auto CpuSequence::layer_count() const -> std::size_t { return impl_->traces.size(); }
 
 auto CpuSequence::layer(std::size_t index) const -> LayerTrace {
-    const auto& s = impl_->states.at(index);
-    return {s.hidden, s.delta.history, s.delta.memory, s.kv.keys, s.kv.values};
+    auto& trace = impl_->traces.at(index);
+    if (!position())
+        return {};
+    const auto& s = impl_->slot->layers[index];
+    if (impl_->model->config.layers[index] == qwen35::LayerKind::full_attention) {
+        const auto view = impl_->view(index);
+        const auto width = impl_->model->cache.layout.width;
+        if (trace.keys.size() != position() * width) {
+            trace.keys.resize(position() * width);
+            trace.values.resize(position() * width);
+            for (std::size_t t = 0; t < position(); ++t) {
+                std::ranges::copy(view.row(t, 0), trace.keys.data() + t * width);
+                std::ranges::copy(view.row(t, 1), trace.values.data() + t * width);
+            }
+        }
+    }
+    return {s.hidden, s.delta.history, s.delta.memory, trace.keys, trace.values};
 }
 
 void CpuSequence::reset() noexcept {
-    for (auto& state : impl_->states) {
-        state = {};
-    }
+    impl_->pages.clear();
+    impl_->slot.reset();
+    for (auto& trace : impl_->traces)
+        trace = {};
     impl_->position = 0;
 }
 
@@ -161,11 +215,13 @@ void CpuSequence::step(TokenId id, CpuProfile* profile) {
     cpu::Vector embedding(model.config.hidden);
     model.read_embedding(id, embedding);
     timer.lap(&CpuProfile::embedding);
+    impl_->reserve();
     cpu::Input input = embedding;
     try {
         for (std::size_t i = 0; i < layer_count(); ++i) {
-            auto& state = impl_->states[i];
-            model.layers[i].forward(model.config, input, state, model.threads, profile);
+            auto& state = impl_->slot->layers[i];
+            const auto pages = impl_->view(i);
+            model.layers[i].forward(model.config, input, state, model.threads, profile, &pages);
             input = state.hidden;
         }
     } catch (...) {
@@ -181,7 +237,7 @@ auto CpuSequence::logits() const -> std::vector<float> {
     if (!position() || layer_count() != model.config.layers.size()) {
         throw std::logic_error("logits require a completed token through all decoder layers");
     }
-    auto normalized = impl_->states.back().hidden;
+    auto normalized = impl_->slot->layers.back().hidden;
     cpu::rms_norm(normalized, model.output_norm, model.config.rms_epsilon);
     return model.project(normalized);
 }

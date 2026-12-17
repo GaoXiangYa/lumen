@@ -85,7 +85,7 @@ auto load_layer(WeightReader& reader, std::size_t index, LayerKind kind) -> Host
 }
 
 void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state, int threads,
-                           CpuProfile* profile) const {
+                           CpuProfile* profile, const CpuKvPages* pages) const {
     cpu::StageTimer timer{profile};
     cpu::Vector normalized(input.begin(), input.end());
     cpu::rms_norm(normalized, weights_.attn_norm, c.rms_epsilon);
@@ -110,7 +110,7 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
         timer.lap(&CpuProfile::attention_projections);
         attention = full_attention(
             c, {qkv.first(qg_width), qkv.subspan(qg_width, kv_width), qkv.last(kv_width)},
-            full.q_norm, full.k_norm, state.kv);
+            full.q_norm, full.k_norm, state.kv, pages);
         timer.lap(&CpuProfile::full_attention);
     }
 
