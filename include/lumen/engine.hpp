@@ -28,23 +28,53 @@ struct GenerationResult {
     std::vector<TokenId> tokens; // Continuation only, excluding EOS.
     StopReason stop_reason;
     std::size_t position;
+    std::size_t reused_tokens{}; // Prompt IDs already present in this session's sequence.
 };
 
-// One fresh sequence per request. Calls share model weights and must be serial.
+// Supply the complete prompt on every turn. Only an unchanged prefix can
+// retain both attention and recurrent state. Sessions share the loaded backend.
+class Session {
+  public:
+    ~Session();
+    Session(Session&&) noexcept;
+    auto operator=(Session&&) noexcept -> Session&;
+    Session(const Session&) = delete;
+    auto operator=(const Session&) -> Session& = delete;
+
+    [[nodiscard]] auto generate(std::span<const TokenId> prompt,
+                                const GenerationOptions& options = {}) -> GenerationResult;
+    [[nodiscard]] auto position() const noexcept -> std::size_t;
+    void reset();
+
+  private:
+    friend class Engine;
+    Session(std::shared_ptr<Backend> backend, const BackendInfo& info);
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Calls on one backend, including all sessions, must be serial.
 class Engine {
   public:
     explicit Engine(std::unique_ptr<Backend> backend);
     // Convenience constructor supplied by lumen_core. Uses the CPU GGUF backend.
     explicit Engine(const std::filesystem::path& path);
 
+    Engine(const Engine&) = delete;
+    auto operator=(const Engine&) -> Engine& = delete;
+    Engine(Engine&&) noexcept = default;
+    auto operator=(Engine&&) noexcept -> Engine& = default;
+
     [[nodiscard]] auto backend_info() const noexcept -> const BackendInfo& { return info_; }
 
     [[nodiscard]] auto max_context() const -> std::size_t { return info_.max_context; }
+    [[nodiscard]] auto start_session() const -> Session;
+    // One-shot generation still uses an independent, fresh sequence.
     [[nodiscard]] auto generate(std::span<const TokenId> prompt,
                                 const GenerationOptions& options = {}) -> GenerationResult;
 
   private:
-    std::unique_ptr<Backend> backend_;
+    std::shared_ptr<Backend> backend_;
     BackendInfo info_;
 };
 

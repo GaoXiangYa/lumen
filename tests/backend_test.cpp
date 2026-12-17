@@ -10,7 +10,7 @@
 namespace lumen::test {
 namespace {
 struct Calls {
-    int created{}, destroyed{}, prefills{};
+    int created{}, destroyed{}, prefills{}, resets{};
     std::vector<TokenId> steps;
     std::vector<float> fixed_logits;
     bool short_logits = false;
@@ -47,7 +47,10 @@ class TestSequence final : public BackendSequence {
         return {0.F, 2.F, position_ >= 3 ? 3.F : 1.F};
     }
     auto position() const -> std::size_t override { return position_; }
-    void reset() override { position_ = 0; }
+    void reset() override {
+        ++calls_.resets;
+        position_ = 0;
+    }
 
   private:
     Calls& calls_;
@@ -73,6 +76,130 @@ class TestBackend final : public Backend {
 };
 
 constexpr std::array<TokenId, 2> prompt{0, 1};
+
+TEST(Session, ReusesOnlyForwardedTokensAndSkipsEmptyPrefills) {
+    Calls calls;
+    auto session = Engine{std::make_unique<TestBackend>(calls)}.start_session();
+    GenerationOptions options;
+    options.max_new_tokens = 1;
+    const auto first = session.generate(prompt, options);
+    ASSERT_EQ(first.tokens, (std::vector<TokenId>{1}));
+    EXPECT_EQ(first.reused_tokens, 0U);
+    EXPECT_EQ(session.position(), 2U);
+    EXPECT_EQ(session.generate(prompt, options).reused_tokens, 2U);
+    EXPECT_EQ(calls.prefills, 1);
+
+    // The last sampled ID was never stepped. The new prompt must supply it.
+    const std::array<TokenId, 4> next{0, 1, first.tokens.back(), 0};
+    const auto second = session.generate(next);
+    EXPECT_EQ(second.reused_tokens, 2U);
+    EXPECT_EQ(second.stop_reason, StopReason::eos);
+    EXPECT_EQ(session.position(), 4U);
+    EXPECT_EQ(calls.steps, (std::vector<TokenId>{0, 1, 1, 0}));
+    EXPECT_EQ(calls.prefills, 2);
+    EXPECT_EQ(calls.created, 1);
+    EXPECT_EQ(calls.resets, 0);
+}
+
+TEST(Session, ReplaysShortenedOrEditedPromptsAndClearsExplicitly) {
+    Calls calls;
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    auto session = engine.start_session();
+    const auto first = session.generate(prompt);
+    EXPECT_EQ(first.position, 3U);
+    EXPECT_EQ(first.stop_reason, StopReason::eos);
+    // The EOS decision itself did not advance the sequence.
+    const std::array<TokenId, 4> next{0, 1, 1, 2};
+    EXPECT_EQ(session.generate(next).reused_tokens, 3U);
+    EXPECT_EQ(calls.steps, (std::vector<TokenId>{0, 1, 1, 2}));
+    calls.steps.clear();
+    EXPECT_EQ(session.generate(std::array<TokenId, 4>{0, 1, 0, 2}).reused_tokens, 0U);
+    EXPECT_EQ(calls.steps, (std::vector<TokenId>{0, 1, 0, 2}));
+    EXPECT_EQ(session.generate(prompt).reused_tokens, 0U);
+    EXPECT_EQ(calls.resets, 2);
+    session.reset();
+    EXPECT_EQ(session.position(), 0U);
+    EXPECT_EQ(calls.destroyed, 1);
+    EXPECT_EQ(session.generate(next).reused_tokens, 0U);
+    EXPECT_EQ(calls.created, 2);
+}
+
+TEST(Session, InvalidOrEmptyBudgetRequestsPreserveThePriorPrefix) {
+    Calls calls;
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    auto session = engine.start_session();
+    (void)session.generate(prompt);
+    GenerationOptions options;
+    options.context = 1;
+    EXPECT_THROW((void)session.generate(prompt, options), std::length_error);
+    EXPECT_THROW((void)session.generate(std::array<TokenId, 1>{3}), std::out_of_range);
+    options.context = 2;
+    const auto full = session.generate(prompt, options);
+    EXPECT_EQ(full.stop_reason, StopReason::context);
+    EXPECT_EQ(full.position, 0U);
+    options.context.reset();
+    options.max_new_tokens = 0;
+    EXPECT_EQ(session.generate(prompt, options).stop_reason, StopReason::max_new_tokens);
+    options.sampling.top_p = 0;
+    EXPECT_THROW((void)session.generate(prompt, options), std::invalid_argument);
+    EXPECT_EQ(session.position(), 3U);
+    EXPECT_EQ(session.generate(std::array<TokenId, 3>{0, 1, 1}).reused_tokens, 3U);
+    EXPECT_EQ(calls.steps.size(), 3U);
+}
+
+TEST(Session, CancelsDuringSuffixAndDecodeThenReplaysOnRetry) {
+    Calls calls;
+    calls.fixed_logits = {0.F, 1.F, 0.F};
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    auto session = engine.start_session();
+    GenerationOptions options;
+    options.max_new_tokens = 1;
+    (void)session.generate(prompt, options);
+    const std::array<TokenId, 4> next{0, 1, 1, 0};
+    options.should_stop = [&] { return calls.steps.size() == 3; };
+    const auto partial = session.generate(next, options);
+    EXPECT_EQ(partial.reused_tokens, 2U);
+    EXPECT_EQ(partial.position, 3U);
+    EXPECT_EQ(partial.stop_reason, StopReason::cancelled);
+    EXPECT_EQ(session.position(), 0U);
+    EXPECT_EQ(calls.destroyed, 1);
+
+    options.max_new_tokens = 3;
+    bool stop = false;
+    options.should_stop = [&] { return stop; };
+    options.on_token = [&](TokenId) { stop = true; };
+    const auto cancelled = session.generate(next, options);
+    EXPECT_EQ(cancelled.tokens, (std::vector<TokenId>{1}));
+    EXPECT_EQ(cancelled.stop_reason, StopReason::cancelled);
+    EXPECT_EQ(session.position(), 0U);
+    EXPECT_EQ(calls.destroyed, 2);
+    const auto retry = session.generate(next);
+    EXPECT_EQ(retry.reused_tokens, 0U);
+    EXPECT_EQ(retry.tokens, engine.generate(next).tokens);
+}
+
+TEST(Session, DiscardsFailedTurnsAndRejectsReentrantCallbacks) {
+    Calls calls;
+    Engine engine{std::make_unique<TestBackend>(calls)};
+    auto session = engine.start_session();
+    (void)session.generate(prompt);
+    calls.fail_step = true;
+    const std::array<TokenId, 4> next{0, 1, 1, 0};
+    EXPECT_THROW((void)session.generate(next), std::runtime_error);
+    EXPECT_EQ(session.position(), 0U);
+    calls.fail_step = false;
+    GenerationOptions options;
+    options.on_token = [&](TokenId) {
+        EXPECT_THROW(session.reset(), std::logic_error);
+        EXPECT_THROW((void)session.generate(prompt), std::logic_error);
+        throw std::runtime_error("stream failed");
+    };
+    EXPECT_THROW((void)session.generate(prompt, options), std::runtime_error);
+    EXPECT_EQ(calls.destroyed, 2);
+    EXPECT_EQ(session.position(), 0U);
+    EXPECT_EQ(session.generate(next).reused_tokens, 0U);
+    EXPECT_EQ(calls.created, 3);
+}
 
 TEST(Backend, InjectedModelUsesBulkPrefillAndSharedGenerationPolicy) {
     Calls calls;

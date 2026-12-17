@@ -19,7 +19,7 @@ struct BackendInfo {
     std::optional<TokenId> eos_id;
 };
 
-// A request owns its sequence. Backend calls are synchronous and may throw.
+// A session owns its sequence. Backend calls are synchronous and may throw.
 // After an error the engine discards the sequence.
 class BackendSequence {
   public:
@@ -36,6 +36,7 @@ class BackendSequence {
     // Return one host FP32 score per vocabulary entry without advancing the sequence.
     [[nodiscard]] virtual auto logits() const -> std::vector<float> = 0;
     [[nodiscard]] virtual auto position() const -> std::size_t = 0;
+    // Restore the same state as a fresh sequence, including all recurrent caches.
     virtual void reset() = 0;
 };
 
