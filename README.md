@@ -2,7 +2,7 @@
 
 Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从一个 GGUF 文件出发，沿着代码看懂每一个 token 如何生成、每一层保留了什么状态，以及单张 GPU 如何加速同一套计算。
 
-**已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持单请求，保留前四层跟踪实验。
+**已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持[多请求调度与批量解码](#m5-多请求推理)，保留前四层跟踪实验。
 
 ## 直接对话
 
@@ -539,6 +539,58 @@ auto result = session.generate(prompt_ids);
 
 实测范围为 Qwen3.5-0.8B 的两份半精度 GGUF，参见[整模数值、显存与吞吐记录](eval/README.md#单卡-cuda-对照)。显存预算需按 FP32 权重计算。更大模型和量化文件尚未验证。
 
+## M5 多请求推理
+
+[离线示例](examples/schedule.cpp)用两个活跃槽位、每轮 4 个输入位置、单条提示词每轮最多 3 个位置，演示等待、补位和取消。可以直接用测试生成的微型 GGUF 观察调度过程。
+
+```sh
+cmake --build build --parallel
+ctest --test-dir build -R 'make_fixtures|schedule_example' --output-on-failure
+./build/lumen-schedule build/tests/deep.gguf
+```
+
+| 轮次 | 请求 1 | 请求 2 | 请求 3 |
+| --- | --- | --- | --- |
+| 1 | 预填充 3 个位置 | 输入 1 个 ID，输出首个 token 并结束 | 在两轮之间提交 |
+| 2 | 再处理 3 个位置，随后被取消 | 已释放 | 处理第 1 个位置 |
+| 3 | 返回取消事件，位置仍为 6 | | 处理第 2 个位置，输出首个 token |
+| 4～5 | | | 逐个输入上次输出的 token，完成生成 |
+
+### C++ 接口
+
+[Engine](include/lumen/engine.hpp) 的 `submit` 复制提示词和生成选项，返回请求 ID。回调中引用的外部对象需保持有效。调用方在同一线程上驱动 `step()`，每次调用完成一轮。可以在两轮间追加请求或调用 `cancel(id)`。取消立即释放序列，在下一轮交付一次结束事件。请勿在生成回调内重入引擎。
+
+```cpp
+lumen::SchedulerOptions limits{.max_sequences = 4, .max_batched_tokens = 128,
+                               .prefill_chunk = 32};
+lumen::Engine engine{lumen::make_cuda_backend(model_path), limits};
+const auto a = engine.submit(first_prompt);
+const auto b = engine.submit(second_prompt);
+while (engine.has_pending_requests()) {
+    for (const auto& event : engine.step()) {
+        if (event.error)
+            std::rethrow_exception(event.error);
+        if (event.token)
+            std::cout << event.id << " " << *event.token << '\n';
+        if (event.finished())
+            std::cout << event.id << " finished\n";
+    }
+}
+```
+
+每个被调度的请求每轮收到一个事件。部分预填充可以没有输出。最后一个 token 和结束原因可以同时出现，EOS 只报告结束原因。错误由对应事件的 `error` 携带，示例选择立即抛出。实际调用方也可以记录该错误后继续处理其余请求。一次设备批量前向失败时，整组参与计算的序列都会被丢弃，避免重试已写入的状态。
+
+只关心完整输出时，使用 `engine.generate_batch(requests)`。它在独立队列内执行，按输入顺序返回结果，已有的公开队列保持原状。参数错误在执行前抛出。执行期错误在其余请求完成后重新抛出。并发上限对每个队列分别生效。多轮对话可继续用 `Session::generate()` 复用已完成的前缀。
+
+### 从调度到计算
+
+1. [Turn](src/runtime/turn.cpp) 持有采样器和本轮生成进度。最后一个提示词位置可以直接采样，只有下一轮前向才会把采样结果写入序列。
+2. [Scheduler](src/runtime/scheduler.cpp) 按到达顺序填满空位，等待请求无需分配后端序列。每轮为后面的活跃请求各预留一个输入位置。预算不足时，已处理请求排到队尾。每条请求每轮最多处理一个提示词块或一个解码位置。
+3. [Backend](include/lumen/backend.hpp) 默认按请求串行执行。CPU 和已有的自定义后端可直接使用。调度器按后端的 `decode_capacity()` 拆分解码批次，单行走原有的 `step()`。
+4. [CUDA 前向](src/models/qwen35/cuda_model.cpp) 借用第一条序列的流和工作区。解码时，每行对应不同的请求。注意力投影和 FFN 使用手写 GEMM，各行按自己的位置访问 KV、卷积历史和递推矩阵。每层结果写回对应序列，完成同步后逐请求输出 logits 并在主机采样。当前跨请求合并限于解码，预填充按请求分块执行。
+
+[多请求实验记录](bench/scheduling.md)给出实际批宽、数值对照、显存、延迟和吞吐测量方法。
+
 ## 第一个可用版本
 
 **v0.1 在 CPU 上用一个 Qwen3.5-0.8B GGUF 文件完成单请求、纯文本、贪心生成。** 读者可以查看输入 token、逐层张量形状、状态占用和下一 token 的候选分数。保留这条参考路径，CUDA、量化和批处理都用它做对照。
@@ -548,7 +600,7 @@ auto result = session.generate(prompt_ids);
 | 模型 | Qwen3.5 Dense 文本主干，按 0.8B、2B、4B、9B 逐个验证，当前规划上限为 9B。暂缓视觉、视频、MoE 和多 token 预测（MTP） |
 | 输入 | 仅 GGUF。先支持单文件、小端 v3，从同一文件读取配置、权重和词表。后续按大模型样本需要支持分片 GGUF |
 | 执行 | CPU 或单张 NVIDIA GPU。每次运行选择一个后端，不做多卡、分布式或跨设备拆层 |
-| 使用方式 | 离线 CLI 和小型 C++ API 支持聊天消息、原始文本和 token ID。`lumen-cli` 支持多轮流式输出，批量请求留待后续 |
+| 使用方式 | 离线 CLI 和小型 C++ API 支持聊天消息、原始文本和 token ID。`lumen-cli` 支持多轮流式输出，C++ API 支持多请求推理 |
 | 工程 | C++20、CMake、GoogleTest、CTest。CUDA 可选，CPU 构建无需 CUDA Toolkit。推理运行时不依赖 Python、PyTorch 或 llama.cpp |
 
 启用 CUDA 的构建支持以下两条命令。
@@ -593,7 +645,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ## 模块与所有权
 
-按数据流组织代码。初期由 `Engine` 直接驱动单个请求，出现多请求需求后再提取调度器。
+按数据流组织代码。`Session` 与多请求调度器共用一套分步生成逻辑。
 
 | 计划目录 | 责任与边界 |
 | --- | --- |
@@ -640,7 +692,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ## 交付路线与验收
 
-详细范围与验收条件见[开发计划](ROADMAP.md)。当前以 0.8B 为主，单卡 CUDA 已完成 0.8B 对照，下一阶段优先完善[多请求推理](ROADMAP.md#m5-多请求推理提案)。量化、CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
+详细范围与验收条件见[开发计划](ROADMAP.md)。当前已在 0.8B 上验证[多请求推理](#m5-多请求推理)，下一阶段候选是缓存管理。量化、CPU 性能调优和更大模型适配后移，`lumen-server` 暂不排期。
 
 | 阶段 | 交付物 | 怎样确认做对了 |
 | --- | --- | --- |
@@ -656,7 +708,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | M3.6 · 正确性评估（已实现） | [固定历史回放和独立生成](eval/README.md)，按模型哈希匹配参考 | 对比全词表、Top-K、贪心 ID 和停止原因。通过人为扰动验证位置和层号 |
 | M3.7 · 基础张量与内存（已实现） | [张量与零拷贝视图](src/core/tensor.hpp)、[非连续布局与广播](#非连续布局与广播)，迁移 CPU 投影、KV 与 DeltaNet | 检查形状、借用和越界。两份 0.8B 权重重构前后逐层与全词表零容差回归通过 |
 | M4 · 单卡 CUDA（已实现） | [手写 CUDA 算子与分块预填充](#单卡-cuda-推理)，权重与状态常驻显存 | 与 CPU 对照各层及多步 logits。一次输入、不同分块和逐 token 输入在容差内一致，记录峰值显存 |
-| M5 · 多请求推理（提案） | 单请求分步执行、增量事件、连续批处理、分块调度与 CUDA 批量解码 | 对照独立执行，验证请求取消、槽位复用和状态隔离，测量排队时间、首 token 延迟和吞吐 |
+| M5 · 多请求推理（已实现） | 单请求分步执行、增量事件、连续批处理、分块调度与 CUDA 批量解码 | 对照独立执行，验证请求取消、槽位复用和状态隔离，测量排队时间、首 token 延迟和吞吐 |
 | M6 · 缓存管理（候选） | 分页 KV、DeltaNet 状态槽、内存预算与跨请求前缀复用 | 复用点的 KV、卷积历史和递推状态一致。覆盖资源不足、分叉和回收 |
 | 暂缓 · 量化与模型适配 | 先用 0.8B Q4_1 验证，再支持 Q8_0、Q4_0 与 Q4_K_M 所需的混合编码 | 对同一量化文件核对块解码、矩阵乘、logits 和生成结果 |
 
