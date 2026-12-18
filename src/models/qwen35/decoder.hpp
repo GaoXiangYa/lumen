@@ -3,6 +3,7 @@
 #include "core/tensor.hpp"
 #include "delta_net.hpp"
 #include "full_attention.hpp"
+#include "graph.hpp"
 #include "io/weight_reader.hpp"
 
 #include <lumen/cpu_model.hpp>
@@ -38,14 +39,15 @@ using HostWeights = LayerWeights<Tensor<float>, cpu::Vector>;
 
 class DecoderLayer {
   public:
-    DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind)
-        : weights_{load_layer(reader, index, kind)} {}
+    DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind, BlockGraph graph)
+        : weights_{load_layer(reader, index, kind)}, graph_{std::move(graph)} {}
     void forward(const ModelConfig& config, cpu::Input input, LayerState& state, int threads = 1,
                  CpuProfile* profile = nullptr, const CpuKvPages* pages = nullptr,
                  AttentionMode mode = AttentionMode::standard) const;
 
   private:
     HostWeights weights_;
+    BlockGraph graph_;
 };
 
 } // namespace lumen::qwen35

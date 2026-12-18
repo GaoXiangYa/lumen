@@ -138,7 +138,9 @@ auto CpuModel::start_sequence(std::optional<std::size_t> layer_limit) -> CpuSequ
     impl_->layers.reserve(count);
     while (impl_->layers.size() < count) {
         const auto index = impl_->layers.size();
-        impl_->layers.emplace_back(impl_->weights, index, impl_->config.layers[index]);
+        const auto kind = impl_->config.layers[index];
+        impl_->layers.emplace_back(impl_->weights, index, kind,
+                                   qwen35::build_block(impl_->config, kind));
     }
     if (count == depth && impl_->output_norm.empty()) {
         impl_->output_norm = impl_->weights.load("output_norm.weight");

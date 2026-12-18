@@ -71,6 +71,7 @@ add_library(lumen_core STATIC
     src/models/qwen35/delta_net.cpp
     src/models/qwen35/decoder.cpp
     src/models/qwen35/full_attention.cpp
+    src/models/qwen35/graph.cpp
     src/models/qwen35/weights.cpp
     src/runtime/default_backend.cpp)
 target_compile_features(lumen_core PUBLIC cxx_std_20)
