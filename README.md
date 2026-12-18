@@ -723,6 +723,16 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 原有逐层摘要保持不变。加 `--trace-ops` 可在终端查看逐算子结果。`--check-finite` 遇到 NaN 或无穷时记录首个异常节点并停止。详见[调试实验](examples/debugging.md)，包括数值复算、异常样本、日志级别、Chrome Trace、Graphviz 和 C++ 回调。
 
+## CPU 内存规划
+
+```sh
+ctest --test-dir build -R '^make_fixtures$' --output-on-failure
+./build/lumen memory build/tests/deep.gguf --layer 0
+./build/lumen memory build/tests/deep.gguf --format html > build/memory.html
+```
+
+打开报告，逐步查看哪些节点仍需保留、哪些区间已经空闲，以及原地写入何时安全。CPU 解码层使用[内存规划器](include/lumen/memory_plan.hpp)，每条序列在各层和 token 之间复用一块 FP32 工作区。完整的 Trace 和静态图 HTML 也可切换到「内存规划」。[动手实验](examples/memory-plan.md)从微型图的 96 B 工作区开始，练习改变依赖、检查地址并分析 0.8B 模型中的内存碎片。
+
 ## 模型与计算图
 
 ```sh

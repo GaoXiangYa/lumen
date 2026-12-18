@@ -69,6 +69,8 @@ S_new        = 衰减后的记忆 + k × (β × 预测误差)ᵀ
 - HTML 自动嵌入状态样本。使用 `--format json --values` 时，对应注意力事件也包含 `state`。普通 JSON 不含状态样本。需要检查完整矩阵时，在 [OperatorTrace](../include/lumen/trace.hpp) 回调里用 `std::get_if<lumen::DeltaUpdate>(&event.state)` 读取 `memory`。KV 的 `KvUpdate` 只借出本步新写入的两行。
 - 静态图没有运行时状态。单独使用 `--layer` 时只能观察指定层。想并排比较两种机制，请在这份模型上保留默认前四层，或使用 `--layers 8`。
 
+切换到**内存规划**，可检查同一位置的临时向量何时释放。详见[工作区与生命周期实验](memory-plan.md)。
+
 ## 3. 用一个元素复算残差
 
 ```sh

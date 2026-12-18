@@ -18,6 +18,7 @@
 - [模型与计算图](examples/graph-model.md)已接入 GGUF 架构分派、CPU 和 CUDA 解码层。用 `lumen graph` 查看依赖，用独立的课堂示例练习自定义算子和模型注册。
 - [教学调试工具](examples/debugging.md)已支持 CPU 解码层逐算子跟踪、静态与运行时离线可视化、JSON、DOT 和 Chrome Trace 导出。静态图和运行时共用节点编号，支持非有限值检查、分级日志与异常链。回归覆盖[观测接口](tests/trace_test.cpp)和[命令行报告](tests/debug.cmake)。
 - [历史状态可视化](examples/debugging.md#2-追踪五个-token-的历史状态)在同一时间轴对照 CPU 分页 KV 的逐行追加、DeltaNet 卷积窗口和递推矩阵的更新。可按层和头检查状态样本，支持跨页、逐步回放与跳回算子。
+- [CPU 内存规划](examples/memory-plan.md)已接入单 token 解码层。按最后读取和原地写入条件放置 FP32 图临时值，每条序列复用一块工作区。`lumen memory` 支持文本、JSON 和交互式 HTML。算子内部临时数组和 CUDA 工作区仍单独管理。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序
