@@ -1,6 +1,7 @@
 #include "decoder.hpp"
 #include "backends/cpu/profile.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <initializer_list>
 #include <limits>
@@ -85,98 +86,100 @@ auto load_layer(WeightReader& reader, std::size_t index, LayerKind kind) -> Host
             read_rows(reader, {prefix + "ffn_down.weight"})};
 }
 
-void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state, int threads,
-                           CpuProfile* profile, const CpuKvPages* pages, AttentionMode mode,
-                           TraceContext trace) const {
+void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state,
+                           DecoderWorkspace& work, int threads, CpuProfile* profile,
+                           const CpuKvPages* pages, AttentionMode mode, TraceContext trace) const {
     cpu::StageTimer timer{profile};
-    cpu::Vector normalized, packed, ba, attention, residual, gate, up;
+    // No resize after binding views. Standalone layer tests can supply an empty workspace.
+    if (work.arena.size() < plan_.arena_size())
+        work.arena.resize(plan_.arena_size());
+    state.hidden.resize(c.hidden);
     const auto& w = weights_;
     std::vector<DeltaGate> gates;
     if (trace.observer && std::holds_alternative<HostWeights::Linear>(w.attention))
         gates.resize(c.value_heads);
-    // Only values whose last consumer has run may be overwritten. In this
-    // graph each Add and SwiGLU consumes its first input for the last time.
-    const auto binary = [](auto op, cpu::Vector& dst, cpu::Input a, cpu::Input b) -> cpu::Input {
-        if (dst.data() != a.data())
-            dst.assign(a.begin(), a.end());
-        op(dst, b);
-        return dst;
-    };
-    const auto evaluate = [&](const BlockGraph::Node& node, auto arg) -> cpu::Input {
+    const auto evaluate = [&](const BlockGraph::Node& node, auto arg, std::span<float> dst) {
         const auto a = arg(0);
+        const auto copy_first = [&] {
+            if (dst.data() != a.data())
+                std::ranges::copy(a, dst.begin());
+        };
+        const auto linear = [&](const Tensor<float>& matrix) {
+            cpu::matvec_into(matrix.view(), a, dst, threads);
+        };
         switch (node.op) {
         case Op::attention_norm:
         case Op::post_norm:
-            normalized.assign(a.begin(), a.end());
-            cpu::rms_norm(normalized, node.op == Op::attention_norm ? w.attn_norm : w.post_norm,
+            copy_first();
+            cpu::rms_norm(dst, node.op == Op::attention_norm ? w.attn_norm : w.post_norm,
                           c.rms_epsilon);
-            return normalized;
+            return;
         case Op::qkv:
-            if (const auto* linear = std::get_if<HostWeights::Linear>(&w.attention))
-                packed = cpu::matvec(linear->qkv_gate.view(), a, threads);
+            if (const auto* delta = std::get_if<HostWeights::Linear>(&w.attention))
+                linear(delta->qkv_gate);
             else
-                packed =
-                    cpu::matvec(std::get<HostWeights::Full>(w.attention).qkv.view(), a, threads);
-            return packed;
+                linear(std::get<HostWeights::Full>(w.attention).qkv);
+            return;
         case Op::beta_alpha:
-            ba = cpu::matvec(std::get<HostWeights::Linear>(w.attention).beta_alpha.view(), a,
-                             threads);
-            return ba;
+            linear(std::get<HostWeights::Linear>(w.attention).beta_alpha);
+            return;
         case Op::delta_net: {
-            const auto& linear = std::get<HostWeights::Linear>(w.attention);
+            const auto& delta = std::get<HostWeights::Linear>(w.attention);
             const auto b = arg(1);
             timer.lap(&CpuProfile::attention_projections);
-            attention = delta_net(c,
-                                  {a.first(c.conv_channels()), a.last(c.value_width()),
-                                   b.first(c.value_heads), b.last(c.value_heads)},
-                                  {linear.kernel, linear.dt_bias, linear.decay_rate, linear.norm},
-                                  state.delta, gates);
+            delta_net_into(c,
+                           {a.first(c.conv_channels()), a.last(c.value_width()),
+                            b.first(c.value_heads), b.last(c.value_heads)},
+                           {delta.kernel, delta.dt_bias, delta.decay_rate, delta.norm}, state.delta,
+                           dst, gates);
             timer.lap(&CpuProfile::delta_net);
-            return attention;
+            return;
         }
         case Op::full_attention: {
             const auto& full = std::get<HostWeights::Full>(w.attention);
             const auto qg = 2 * c.query_heads * c.head_dim, kv = c.kv_heads * c.head_dim;
             timer.lap(&CpuProfile::attention_projections);
-            attention = full_attention(c, {a.first(qg), a.subspan(qg, kv), a.last(kv)}, full.q_norm,
-                                       full.k_norm, state.kv, pages, mode);
+            full_attention_into(c, {a.first(qg), a.subspan(qg, kv), a.last(kv)}, full.q_norm,
+                                full.k_norm, state.kv, dst, pages, mode);
             timer.lap(&CpuProfile::full_attention);
-            return attention;
+            return;
         }
         case Op::attention_output:
-            residual = cpu::matvec(w.output.view(), a, threads);
-            return residual;
+            linear(w.output);
+            return;
         case Op::attention_residual:
-            binary(cpu::add, residual, a, arg(1));
-            timer.lap(&CpuProfile::attention_projections);
-            return residual;
-        case Op::gate:
-            gate = cpu::matvec(w.gate.view(), a, threads);
-            return gate;
-        case Op::up:
-            up = cpu::matvec(w.up.view(), a, threads);
-            return up;
-        case Op::swiglu:
-            return binary(cpu::swiglu, gate, a, arg(1));
-        case Op::down:
-            state.hidden = cpu::matvec(w.down.view(), a, threads);
-            return state.hidden;
         case Op::ffn_residual:
-            binary(cpu::add, state.hidden, a, arg(1));
-            timer.lap(&CpuProfile::ffn);
-            return state.hidden;
+            copy_first();
+            cpu::add(dst, arg(1));
+            timer.lap(node.op == Op::attention_residual ? &CpuProfile::attention_projections
+                                                        : &CpuProfile::ffn);
+            return;
+        case Op::gate:
+            linear(w.gate);
+            return;
+        case Op::up:
+            linear(w.up);
+            return;
+        case Op::swiglu:
+            copy_first();
+            cpu::swiglu(dst, arg(1));
+            return;
+        case Op::down:
+            linear(w.down);
+            return;
         }
         throw std::logic_error("unknown CPU graph operation");
     };
-    std::vector<cpu::Input> values;
     // Capture the value before its next consumer can reuse the same storage.
     // No clock reads, statistics or output copies on the ordinary path.
     using Clock = OperatorTrace::Clock;
     std::size_t id = 0;
     const auto run = [&](const BlockGraph::Node& node, auto arg) {
         ++id;
+        auto dst = plan_.destination(id, work.arena, state.hidden);
         const auto start = trace.observer ? Clock::now() : Clock::time_point{};
-        const auto output = evaluate(node, arg);
+        evaluate(node, arg, dst);
+        const cpu::Input output = dst;
         if (trace.observer) {
             const auto elapsed = Clock::now() - start;
             StateUpdate update;
@@ -189,7 +192,7 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
             }
             (*trace.observer)({trace.position,
                                trace.token,
-                               {trace.layer, id, op_name(node.op), node.width, node.inputs},
+                               {trace.layer, id, op_name(node.op), node.width, node.inputs, &plan_},
                                output,
                                start,
                                elapsed,
@@ -197,16 +200,15 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
         }
         return output;
     };
-    cpu::Input result;
     try {
         if (trace.observer)
             (*trace.observer)({trace.position,
                                trace.token,
-                               {trace.layer, 0, "input", input.size(), {}},
+                               {trace.layer, 0, "input", input.size(), {}, &plan_},
                                input,
                                Clock::now(),
                                {}});
-        result = graph_.run(input, values, run);
+        (void)graph_.run(input, work.values, run);
     } catch (const std::exception&) {
         const auto name = id ? op_name(graph_.nodes()[id - 1].op) : "input";
         std::throw_with_nested(std::runtime_error(
@@ -214,8 +216,6 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
             " token=" + std::to_string(trace.token) + " layer=" + std::to_string(trace.layer) +
             " node=%" + std::to_string(id) + " op=" + std::string{name}));
     }
-    if (result.data() != state.hidden.data())
-        state.hidden.assign(result.begin(), result.end());
 }
 
 } // namespace lumen::qwen35

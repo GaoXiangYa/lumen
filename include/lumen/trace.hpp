@@ -10,6 +10,7 @@
 #include <variant>
 
 namespace lumen {
+class MemoryPlan;
 
 // IDs are local to a decoder block. ID 0 denotes its input. All views in a
 // callback are borrowed only until the callback returns (in-place operations).
@@ -18,6 +19,7 @@ struct GraphNodeView {
     std::string_view op;
     std::size_t width;
     std::span<const std::size_t> inputs;
+    const MemoryPlan* memory = nullptr; // borrowed CPU layout, if available
 };
 using GraphVisitor = std::function<void(const GraphNodeView&)>;
 

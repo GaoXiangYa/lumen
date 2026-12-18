@@ -156,12 +156,18 @@ struct CpuSequence::Impl {
     std::shared_ptr<CpuModel::Impl> model;
     std::shared_ptr<CpuSlot> slot;
     CpuCache::Pages pages;
+    qwen35::DecoderWorkspace work;
     // Only diagnostics need a contiguous copy of paged KV.
     mutable std::vector<qwen35::KvState> traces;
     std::size_t position = 0;
 
     Impl(std::shared_ptr<CpuModel::Impl> owner, std::size_t count)
-        : model{std::move(owner)}, traces(count) {}
+        : model{std::move(owner)}, traces(count) {
+        std::size_t size = 0;
+        for (std::size_t i = 0; i < count; ++i)
+            size = std::max(size, model->layers[i].arena_size());
+        work.arena.resize(size);
+    }
 
     auto view(std::size_t layer) const -> qwen35::CpuKvPages {
         const auto& layout = model->cache.layout;
@@ -181,6 +187,10 @@ CpuSequence::CpuSequence(std::shared_ptr<CpuModel::Impl> model, std::size_t coun
 CpuSequence::~CpuSequence() = default;
 CpuSequence::CpuSequence(CpuSequence&&) noexcept = default;
 auto CpuSequence::operator=(CpuSequence&&) noexcept -> CpuSequence& = default;
+
+auto CpuSequence::workspace_bytes() const noexcept -> std::size_t {
+    return impl_->work.arena.size() * sizeof(float);
+}
 
 auto CpuSequence::position() const -> std::size_t { return impl_->position; }
 auto CpuSequence::layer_count() const -> std::size_t { return impl_->traces.size(); }
@@ -261,8 +271,8 @@ void CpuSequence::step_impl(TokenId id, CpuProfile* profile, const TraceObserver
             auto& state = impl_->slot->layers[i];
             const auto pages = impl_->view(i);
             model.layers[i].forward(
-                model.config, input, state, model.threads, profile, &pages, model.attention,
-                {position(), i, id, !layer || *layer == i ? observer : nullptr});
+                model.config, input, state, impl_->work, model.threads, profile, &pages,
+                model.attention, {position(), i, id, !layer || *layer == i ? observer : nullptr});
             input = state.hidden;
         }
     } catch (...) {

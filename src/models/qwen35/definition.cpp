@@ -16,10 +16,11 @@ Definition::Definition(WeightReader reader)
 void Definition::visit_graph(const GraphVisitor& visitor) const {
     for (std::size_t layer = 0; layer < blocks.size(); ++layer) {
         const auto& graph = blocks[layer];
-        visitor({layer, 0, "input", graph.width(0), {}});
+        const auto plan = cpu_plan(graph);
+        visitor({layer, 0, "input", graph.width(0), {}, &plan});
         std::size_t id = 0;
         for (const auto& node : graph.nodes())
-            visitor({layer, ++id, op_name(node.op), node.width, node.inputs});
+            visitor({layer, ++id, op_name(node.op), node.width, node.inputs, &plan});
     }
 }
 

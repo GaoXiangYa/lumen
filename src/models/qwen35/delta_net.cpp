@@ -57,12 +57,20 @@ void update_head(Input q, Input k, Input v, float decay, float beta, TensorView<
 
 auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w, DeltaState& state,
                std::span<DeltaGate> gates) -> Vector {
+    Vector result(x.z.size());
+    delta_net_into(c, x, w, state, result, gates);
+    return result;
+}
+
+void delta_net_into(const ModelConfig& c, DeltaInputs x, DeltaParameters w, DeltaState& state,
+                    std::span<float> result, std::span<DeltaGate> gates) {
     const std::size_t dim = c.state_dim;
     const auto channels = x.qkv.size();
     const auto heads = c.value_heads;
-    if (dim == 0 || !c.key_heads || !heads || !c.conv_kernel || heads % c.key_heads != 0 ||
-        channels != c.conv_channels() || x.z.size() != c.value_width() || x.beta.size() != heads ||
-        x.alpha.size() != heads || w.kernel.size() != Shape{channels, c.conv_kernel}.numel() ||
+    if (result.size() != x.z.size() || dim == 0 || !c.key_heads || !heads || !c.conv_kernel ||
+        heads % c.key_heads != 0 || channels != c.conv_channels() ||
+        x.z.size() != c.value_width() || x.beta.size() != heads || x.alpha.size() != heads ||
+        w.kernel.size() != Shape{channels, c.conv_kernel}.numel() ||
         (!gates.empty() && gates.size() != heads) || w.dt_bias.size() != heads ||
         w.decay_rate.size() != heads || w.norm.size() != dim) {
         throw std::invalid_argument("invalid DeltaNet input or weight shape");
@@ -85,7 +93,7 @@ auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w, DeltaStat
         cpu::l2_norm(k.slice(h).span(), c.rms_epsilon);
     }
 
-    Vector result(value_shape.numel());
+    std::ranges::fill(result, 0.F); // update_head accumulates into recycled storage.
     const TensorView<float> output{std::span{result}, value_shape};
     for (std::size_t h = 0; h < heads; ++h) {
         // GGUF conversion tiles the V heads in groups of K heads. For two K
@@ -104,6 +112,5 @@ auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w, DeltaStat
             head[j] *= cpu::silu(z[j]);
         }
     }
-    return result;
 }
 } // namespace lumen::qwen35

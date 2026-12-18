@@ -26,6 +26,10 @@ struct AttentionInputs {
     cpu::Input query_gate, key, value;
 };
 
+void full_attention_into(const ModelConfig& config, AttentionInputs x, cpu::Input q_norm,
+                         cpu::Input k_norm, KvState& state, std::span<float> output,
+                         const CpuKvPages* pages, AttentionMode mode);
+
 // Normalize and rotate Q/K, append this position, then read the causal prefix.
 [[nodiscard]] auto full_attention(const ModelConfig& config, AttentionInputs x, cpu::Input q_norm,
                                   cpu::Input k_norm, KvState& state,

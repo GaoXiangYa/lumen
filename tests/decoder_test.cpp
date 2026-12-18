@@ -1,5 +1,6 @@
 #include "models/qwen35/decoder.hpp"
 #include "sample_file.hpp"
+#include <limits>
 
 namespace lumen::qwen35 {
 namespace {
@@ -37,14 +38,17 @@ TEST(DecoderLayer, SplitAndFusedProjectionsGiveTheSameFourLayers) {
     validate_weights(split.document(), c);
     validate_weights(fused.document(), c);
     ASSERT_EQ(c.layers.size(), 4U);
+    DecoderWorkspace work;
     cpu::Vector x{1, -2, 0.5F, 0};
     for (std::size_t i = 0; i < c.layers.size(); ++i) {
         SCOPED_TRACE(i);
         LayerState one, two;
         const DecoderLayer separate{split, i, c.layers[i], build_block(c, c.layers[i])},
             combined{fused, i, c.layers[i], build_block(c, c.layers[i])};
-        separate.forward(c, x, one);
-        combined.forward(c, x, two);
+        separate.forward(c, x, one, work);
+        // Recycled outputs may contain anything. Accumulators must clear their own spans.
+        std::ranges::fill(work.arena, std::numeric_limits<float>::quiet_NaN());
+        combined.forward(c, x, two, work);
         EXPECT_NE(one.hidden, x);
         EXPECT_EQ(one.hidden, two.hidden);
         EXPECT_EQ(one.delta.memory, two.delta.memory);
@@ -57,10 +61,12 @@ TEST(DecoderLayer, ZeroSublayersLeaveTheResidualStreamUnchanged) {
     const SampleFile file{Sample::numeric};
     WeightReader reader{file.path()};
     const auto c = read_config(reader.document());
+    DecoderWorkspace work;
     const cpu::Vector x{1, 2, -1, 0};
     for (std::size_t i = 0; i < c.layers.size(); ++i) {
         LayerState state;
-        DecoderLayer{reader, i, c.layers[i], build_block(c, c.layers[i])}.forward(c, x, state);
+        DecoderLayer{reader, i, c.layers[i], build_block(c, c.layers[i])}.forward(c, x, state,
+                                                                                  work);
         EXPECT_EQ(state.hidden, x);
     }
 }

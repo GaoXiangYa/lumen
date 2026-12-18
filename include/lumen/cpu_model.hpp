@@ -87,6 +87,8 @@ class CpuSequence final : public BackendSequence {
     // A throwing observer aborts the step and resets all sequence state.
     void trace_step(TokenId id, const TraceObserver& observer,
                     std::optional<std::size_t> layer = {});
+    // Shared across the sequence's layers and steps. Excludes long-lived cache state.
+    [[nodiscard]] auto workspace_bytes() const noexcept -> std::size_t;
     // Project the latest position on demand, without changing the residual stream
     // or caches. Requires a full sequence and at least one successful step.
     [[nodiscard]] auto logits() const -> std::vector<float> override;

@@ -19,6 +19,9 @@ struct DeltaParameters {
     cpu::Input kernel, dt_bias, decay_rate, norm;
 };
 
+void delta_net_into(const ModelConfig& config, DeltaInputs x, DeltaParameters weights,
+                    DeltaState& state, std::span<float> result, std::span<DeltaGate> gates = {});
+
 // One token. Projections are computed by the decoder layer.
 [[nodiscard]] auto delta_net(const ModelConfig& config, DeltaInputs x, DeltaParameters weights,
                              DeltaState& state, std::span<DeltaGate> gates = {}) -> cpu::Vector;

@@ -1,6 +1,7 @@
 #include "sample_file.hpp"
 #include <array>
 #include <lumen/cpu_model.hpp>
+#include <lumen/memory_plan.hpp>
 #include <lumen/model.hpp>
 
 #include <algorithm>
@@ -117,6 +118,51 @@ TEST(Trace, StateUpdatesMatchIndependentSequenceAcrossPagesAndReset) {
             traced.reset();
         }
     }
+}
+
+TEST(Trace, PlannedSpansShareOneArenaAcrossLayersButNeverAcrossSequences) {
+    const SampleFile file{Sample::decoder};
+    CpuModel model{file.path()};
+    auto a = model.start_sequence(), b = model.start_sequence();
+    const auto inspect = [](CpuSequence& seq) {
+        const float* base = nullptr;
+        std::size_t maximum = 0;
+        std::vector<const float*> hidden(seq.layer_count());
+        const auto visit = [&](const OperatorTrace& e) {
+            ASSERT_NE(e.node.memory, nullptr);
+            const auto& plan = *e.node.memory;
+            maximum = std::max(maximum, plan.arena_size());
+            const auto& v = plan.value(e.node.id);
+            EXPECT_EQ(e.output.size(), v.width);
+            if (v.storage == MemoryPlan::Storage::arena) {
+                if (!base) {
+                    ASSERT_EQ(v.offset, 0U);
+                    base = e.output.data();
+                }
+                EXPECT_EQ(e.output.data(), base + v.offset);
+                EXPECT_LE(v.offset + v.width, plan.arena_size());
+            } else if (v.storage == MemoryPlan::Storage::output) {
+                auto& ptr = hidden.at(e.node.layer);
+                if (v.inplace_from) {
+                    EXPECT_EQ(ptr, e.output.data());
+                }
+                ptr = e.output.data();
+            }
+        };
+        seq.trace_step(0, visit);
+        seq.trace_step(1, visit);
+        seq.reset();
+        seq.trace_step(2, visit);
+        EXPECT_EQ(seq.workspace_bytes(), maximum * sizeof(float));
+        for (std::size_t i = 0; i < seq.layer_count(); ++i)
+            EXPECT_EQ(seq.layer(i).hidden.data(), hidden[i]);
+        return base;
+    };
+    const auto* first = inspect(a);
+    const auto saved = a.logits();
+    EXPECT_NE(first, inspect(b));
+    EXPECT_EQ(a.logits(), saved);
+    EXPECT_EQ(b.logits(), saved);
 }
 
 TEST(Trace, FilterRunsDependenciesAndObserverFailureResetsSequence) {

@@ -45,12 +45,21 @@ void flash_attention(cpu::Input query, std::span<float> head, std::size_t length
 
 auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, cpu::Input k_norm,
                     KvState& state, const CpuKvPages* pages, AttentionMode mode) -> cpu::Vector {
+    cpu::Vector output(x.query_gate.size() / 2);
+    full_attention_into(c, x, q_norm, k_norm, state, output, pages, mode);
+    return output;
+}
+
+void full_attention_into(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm,
+                         cpu::Input k_norm, KvState& state, std::span<float> output,
+                         const CpuKvPages* pages, AttentionMode mode) {
     const std::size_t dim = c.head_dim;
     const auto width = c.kv_heads * dim;
-    if (!width || !c.query_heads || c.query_heads % c.kv_heads != 0 ||
-        x.query_gate.size() != 2 * c.query_heads * dim || x.key.size() != width ||
-        x.value.size() != width || q_norm.size() != dim || k_norm.size() != dim ||
-        state.keys.size() != state.values.size() || state.keys.size() % width != 0) {
+    if (output.size() != c.query_heads * dim || !width || !c.query_heads ||
+        c.query_heads % c.kv_heads != 0 || x.query_gate.size() != 2 * c.query_heads * dim ||
+        x.key.size() != width || x.value.size() != width || q_norm.size() != dim ||
+        k_norm.size() != dim || state.keys.size() != state.values.size() ||
+        state.keys.size() % width != 0) {
         throw std::invalid_argument("invalid full attention input or KV shape");
     }
     const auto position = pages ? pages->position : state.keys.size() / width;
@@ -83,7 +92,7 @@ auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, 
 
     const float scale = 1 / std::sqrt(static_cast<float>(dim));
     cpu::Vector scores(mode == AttentionMode::flash ? 0 : position + 1);
-    cpu::Vector output(c.query_heads * dim);
+    std::ranges::fill(output, 0.F); // Both attention paths accumulate into the destination.
     const TensorView<float> heads{std::span{output}, {c.query_heads, dim}};
     for (std::size_t h = 0; h < c.query_heads; ++h) {
         // GGUF row order is [Q0, gate0, Q1, gate1, ...], not [all Q, all gates].
@@ -116,6 +125,5 @@ auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, 
             head[j] *= cpu::sigmoid(gate[j]);
         }
     }
-    return output;
 }
 } // namespace lumen::qwen35

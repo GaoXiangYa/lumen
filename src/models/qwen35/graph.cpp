@@ -28,8 +28,7 @@ auto build_block(const ModelConfig& c, LayerKind kind) -> BlockGraph {
     const auto reduced = graph.add(down, c.hidden, {activated});
     const auto output = graph.pairwise(ffn_residual, reduced, residual);
 
-    // Both executors reuse the norm buffer and update adds and SwiGLU in place.
-    // The CUDA convolution also overwrites the packed DeltaNet projection.
+    // CUDA uses fixed buffers and also overwrites the packed DeltaNet projection.
     graph.check_reuse(norm, post);
     graph.check_reuse(projected, residual);
     graph.check_reuse(g, activated);
@@ -37,6 +36,13 @@ auto build_block(const ModelConfig& c, LayerKind kind) -> BlockGraph {
     if (kind == LayerKind::delta_net)
         graph.check_reuse(packed, mix);
     return graph;
+}
+
+auto cpu_plan(const BlockGraph& graph) -> MemoryPlan {
+    return MemoryPlan{graph, [](Op op) {
+                          return op == Op::attention_residual || op == Op::swiglu ||
+                                 op == Op::ffn_residual;
+                      }};
 }
 
 auto op_name(Op op) -> std::string_view {
