@@ -57,6 +57,19 @@ TEST(DecoderLayer, SplitAndFusedProjectionsGiveTheSameFourLayers) {
     }
 }
 
+TEST(DecoderLayer, RejectsWrongInputWidthBeforeWritingIntoTheArena) {
+    const SampleFile file{Sample::decoder};
+    WeightReader reader{file.path()};
+    const auto c = read_config(reader.document());
+    const DecoderLayer layer{reader, 0, c.layers[0], build_block(c, c.layers[0])};
+    DecoderWorkspace work;
+    LayerState state;
+    EXPECT_THROW(layer.forward(c, cpu::Vector(c.hidden + 1), state, work), std::invalid_argument);
+    EXPECT_THROW(layer.forward(c, cpu::Vector(c.hidden - 1), state, work), std::invalid_argument);
+    EXPECT_TRUE(work.arena.empty());
+    EXPECT_TRUE(state.hidden.empty());
+}
+
 TEST(DecoderLayer, ZeroSublayersLeaveTheResidualStreamUnchanged) {
     const SampleFile file{Sample::numeric};
     WeightReader reader{file.path()};

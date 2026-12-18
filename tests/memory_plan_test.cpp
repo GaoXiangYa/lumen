@@ -26,6 +26,18 @@ TEST(MemoryPlan, ReusesGapsOnlyAfterLastReadAndKeepsSkipValues) {
     EXPECT_EQ(p.separate_size(), 22U);
 }
 
+TEST(MemoryPlan, AFreePrefixTooSmallForTheNextValueCausesFragmentation) {
+    Graph g{2};
+    auto a = g.add(Op::linear, 2, {0});
+    auto b = g.add(Op::linear, 8, {a});
+    auto c = g.add(Op::linear, 4, {b});
+    (void)g.add(Op::linear, 2, {c});
+    MemoryPlan p{g, allow};
+    EXPECT_EQ(p.value(c).offset, 10U);
+    EXPECT_EQ(p.peak_live(), 12U);
+    EXPECT_EQ(p.arena_size(), 14U);
+}
+
 TEST(MemoryPlan, AliasesOnlyUniqueLastUsesAndPropagatesExternalOutput) {
     Graph g{4};
     auto a = g.add(Op::linear, 4, {0});

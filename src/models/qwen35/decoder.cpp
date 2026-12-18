@@ -89,6 +89,8 @@ auto load_layer(WeightReader& reader, std::size_t index, LayerKind kind) -> Host
 void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state,
                            DecoderWorkspace& work, int threads, CpuProfile* profile,
                            const CpuKvPages* pages, AttentionMode mode, TraceContext trace) const {
+    if (input.size() != graph_.width(0))
+        throw std::invalid_argument("decoder input width differs from memory plan");
     cpu::StageTimer timer{profile};
     // No resize after binding views. Standalone layer tests can supply an empty workspace.
     if (work.arena.size() < plan_.arena_size())
@@ -101,6 +103,8 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
     const auto evaluate = [&](const BlockGraph::Node& node, auto arg, std::span<float> dst) {
         const auto a = arg(0);
         const auto copy_first = [&] {
+            if (dst.size() != a.size())
+                throw std::logic_error("decoder copy requires equal graph widths");
             if (dst.data() != a.data())
                 std::ranges::copy(a, dst.begin());
         };
