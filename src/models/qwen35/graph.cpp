@@ -38,11 +38,30 @@ auto build_block(const ModelConfig& c, LayerKind kind) -> BlockGraph {
     return graph;
 }
 
-auto cpu_plan(const BlockGraph& graph) -> MemoryPlan {
-    return MemoryPlan{graph, [](Op op) {
+auto cpu_plan(const BlockGraph& graph, const ModelConfig& c, AttentionMode mode,
+              MemoryOptions options, std::size_t capacity) -> MemoryPlan {
+    std::vector<MemoryPlan::Request> requests;
+    std::size_t id = 0;
+    for (const auto& node : graph.nodes()) {
+        ++id;
+        if (node.op == Op::delta_net) {
+            requests.push_back({id, "conv_qkv", static_cast<std::size_t>(c.conv_channels())});
+            requests.push_back({id, "delta", c.state_dim});
+        } else if (node.op == Op::full_attention) {
+            // Once K is committed to the cache its buffer can rotate one Q head at a time.
+            requests.push_back({id, "key_query", std::size_t{c.kv_heads} * c.head_dim});
+            if (mode == AttentionMode::flash)
+                requests.push_back({id, "flash_tile", std::min<std::size_t>(32, c.max_context)});
+            else
+                requests.push_back({id, "scores", std::min<std::size_t>(capacity, c.max_context)});
+        }
+    }
+    return MemoryPlan{graph,
+                      [](Op op) {
                           return op == Op::attention_residual || op == Op::swiglu ||
                                  op == Op::ffn_residual;
-                      }};
+                      },
+                      options, requests};
 }
 
 auto op_name(Op op) -> std::string_view {

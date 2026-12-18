@@ -35,6 +35,8 @@ using CpuCache = qwen35::CachePool<Tensor<float>, CpuSlot>;
 struct CpuModel::Impl {
     int threads;
     AttentionMode attention;
+    MemoryOptions memory;
+    std::size_t score_capacity;
     WeightReader weights;
     qwen35::ModelConfig config;
     std::vector<qwen35::BlockGraph> blocks;
@@ -54,7 +56,8 @@ struct CpuModel::Impl {
     }
 
     Impl(qwen35::Definition&& def, const ModelOptions& options)
-        : threads{options.threads}, attention{options.attention}, weights{std::move(def.weights)},
+        : threads{options.threads}, attention{options.attention}, memory{options.memory},
+          score_capacity{options.score_capacity}, weights{std::move(def.weights)},
           config{std::move(def.config)}, blocks{std::move(def.blocks)},
           cache{config, options.cache}, eos{def.eos} {}
 };
@@ -68,11 +71,18 @@ auto CpuModel::max_threads() noexcept -> int {
 }
 
 CpuModel::CpuModel(const std::filesystem::path& path, int threads, CacheOptions cache,
-                   AttentionMode attention)
+                   AttentionMode attention, MemoryOptions memory, std::size_t score_capacity)
     : CpuModel{qwen35::Definition{WeightReader{path}},
-               ModelOptions{.threads = threads, .cache = cache, .attention = attention}} {}
+               ModelOptions{.threads = threads,
+                            .cache = cache,
+                            .attention = attention,
+                            .memory = memory,
+                            .score_capacity = score_capacity}} {}
 
 CpuModel::CpuModel(qwen35::Definition&& definition, const ModelOptions& options) {
+    options.memory.validate();
+    if (!options.score_capacity)
+        throw std::invalid_argument("score capacity must be positive");
     if (options.threads < 1 || options.threads > max_threads())
         throw std::invalid_argument("CPU threads: expected 1.." + std::to_string(max_threads()));
     impl_ = std::make_shared<Impl>(std::move(definition), options);
@@ -144,7 +154,9 @@ auto CpuModel::start_sequence(std::optional<std::size_t> layer_limit) -> CpuSequ
     while (impl_->layers.size() < count) {
         const auto index = impl_->layers.size();
         const auto kind = impl_->config.layers[index];
-        impl_->layers.emplace_back(impl_->weights, index, kind, std::move(impl_->blocks[index]));
+        impl_->layers.emplace_back(impl_->weights, index, kind, std::move(impl_->blocks[index]),
+                                   impl_->config, impl_->attention, impl_->memory,
+                                   impl_->score_capacity);
     }
     if (count == depth && impl_->output_norm.empty()) {
         impl_->output_norm = impl_->weights.load("output_norm.weight");
@@ -166,7 +178,7 @@ struct CpuSequence::Impl {
         std::size_t size = 0;
         for (std::size_t i = 0; i < count; ++i)
             size = std::max(size, model->layers[i].arena_size());
-        work.arena.resize(size);
+        work.reserve(size, model->memory.alignment);
     }
 
     auto view(std::size_t layer) const -> qwen35::CpuKvPages {
@@ -272,7 +284,7 @@ void CpuSequence::step_impl(TokenId id, CpuProfile* profile, const TraceObserver
             const auto pages = impl_->view(i);
             model.layers[i].forward(
                 model.config, input, state, impl_->work, model.threads, profile, &pages,
-                model.attention, {position(), i, id, !layer || *layer == i ? observer : nullptr});
+                {position(), i, id, !layer || *layer == i ? observer : nullptr});
             input = state.hidden;
         }
     } catch (...) {

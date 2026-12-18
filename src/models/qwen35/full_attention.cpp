@@ -1,7 +1,6 @@
 #include "full_attention.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -12,8 +11,8 @@ namespace {
 // One causal query, one KV tile at a time. The zero-initialized output doubles
 // as the unnormalized numerator, so scratch space is independent of context.
 void flash_attention(cpu::Input query, std::span<float> head, std::size_t length,
-                     std::size_t kv_head, float scale, const auto& read_head) {
-    std::array<float, 32> scores;
+                     std::size_t kv_head, float scale, const auto& read_head,
+                     std::span<float> scores) {
     float maximum = -std::numeric_limits<float>::infinity();
     float sum = 0;
     for (std::size_t start = 0; start < length; start += scores.size()) {
@@ -46,13 +45,19 @@ void flash_attention(cpu::Input query, std::span<float> head, std::size_t length
 auto full_attention(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm, cpu::Input k_norm,
                     KvState& state, const CpuKvPages* pages, AttentionMode mode) -> cpu::Vector {
     cpu::Vector output(x.query_gate.size() / 2);
-    full_attention_into(c, x, q_norm, k_norm, state, output, pages, mode);
+    const auto position =
+        pages ? pages->position : state.keys.size() / std::max<std::size_t>(1, x.key.size());
+    cpu::Vector keys(x.key.size()),
+        scores(mode == AttentionMode::flash ? 32
+                                            : std::min<std::size_t>(position, c.max_context) + 1);
+    full_attention_into(c, x, q_norm, k_norm, state, output, pages, mode, keys, scores);
     return output;
 }
 
 void full_attention_into(const ModelConfig& c, AttentionInputs x, cpu::Input q_norm,
                          cpu::Input k_norm, KvState& state, std::span<float> output,
-                         const CpuKvPages* pages, AttentionMode mode) {
+                         const CpuKvPages* pages, AttentionMode mode, std::span<float> keys,
+                         std::span<float> scores) {
     const std::size_t dim = c.head_dim;
     const auto width = c.kv_heads * dim;
     if (output.size() != c.query_heads * dim || !width || !c.query_heads ||
@@ -67,7 +72,12 @@ void full_attention_into(const ModelConfig& c, AttentionInputs x, cpu::Input q_n
         throw std::length_error("full attention context exhausted");
     }
 
-    cpu::Vector keys(x.key.begin(), x.key.end());
+    const auto needed =
+        mode == AttentionMode::flash ? std::min<std::size_t>(32, c.max_context) : position + 1;
+    if (keys.size() != width || scores.size() < needed)
+        throw std::length_error("invalid attention scratch capacity");
+    scores = scores.first(needed);
+    std::ranges::copy(x.key, keys.begin());
     const TensorView<float> new_keys{std::span{keys}, {c.kv_heads, dim}};
     for (std::size_t h = 0; h < c.kv_heads; ++h) {
         auto key = new_keys.slice(h).span();
@@ -91,14 +101,14 @@ void full_attention_into(const ModelConfig& c, AttentionInputs x, cpu::Input q_n
     const TensorView<const float> query_gate{x.query_gate, {c.query_heads, 2, dim}};
 
     const float scale = 1 / std::sqrt(static_cast<float>(dim));
-    cpu::Vector scores(mode == AttentionMode::flash ? 0 : position + 1);
+    auto query = keys.first(dim);   // K is now read only from the cache.
     std::ranges::fill(output, 0.F); // Both attention paths accumulate into the destination.
     const TensorView<float> heads{std::span{output}, {c.query_heads, dim}};
     for (std::size_t h = 0; h < c.query_heads; ++h) {
         // GGUF row order is [Q0, gate0, Q1, gate1, ...], not [all Q, all gates].
         const auto q = query_gate.slice(h, 0).span();
         const auto gate = query_gate.slice(h, 1).span();
-        cpu::Vector query(q.begin(), q.end());
+        std::ranges::copy(q, query.begin());
         cpu::rms_norm(query, q_norm, c.rms_epsilon);
         cpu::rope(query, c.rotary_dim, position, c.rope_base);
 
@@ -106,7 +116,7 @@ void full_attention_into(const ModelConfig& c, AttentionInputs x, cpu::Input q_n
         const auto kv_head = h / (c.query_heads / c.kv_heads);
         auto head = heads.slice(h).span();
         if (mode == AttentionMode::flash) {
-            flash_attention(query, head, position + 1, kv_head, scale, read_head);
+            flash_attention(query, head, position + 1, kv_head, scale, read_head, scores);
         } else {
             for (std::size_t t = 0; t <= position; ++t) {
                 const auto key = read_head(t, 0, kv_head);

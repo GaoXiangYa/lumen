@@ -9,10 +9,10 @@ namespace {
 using cpu::Input;
 using cpu::Vector;
 
-auto causal_conv(Input raw, Input kernel, std::size_t width, Vector& history) -> Vector {
+void causal_conv(Input raw, Input kernel, std::size_t width, Vector& history,
+                 std::span<float> output) {
     const auto channels = raw.size();
     const cpu::Matrix filters{kernel, {channels, width}};
-    Vector output(channels);
     for (std::size_t c = 0; c < channels; ++c) {
         const auto taps = filters.slice(c).span();
         float sum = 0;
@@ -26,14 +26,13 @@ auto causal_conv(Input raw, Input kernel, std::size_t width, Vector& history) ->
         std::ranges::copy(Input{history}.subspan(channels), history.begin());
         std::ranges::copy(raw, std::span{history}.last(channels).begin());
     }
-    return output;
 }
 
 // S <- decay * S; delta <- beta * (v - k^T S); S <- S + k delta^T.
 // Read from the updated matrix. Each column is an independent value feature.
 void update_head(Input q, Input k, Input v, float decay, float beta, TensorView<float> memory,
-                 std::span<float> output) {
-    Vector delta(v.size());
+                 std::span<float> output, std::span<float> delta) {
+    std::ranges::fill(delta, 0.F);
     for (std::size_t i = 0; i < k.size(); ++i) {
         auto row = memory.slice(i).span();
         for (std::size_t j = 0; j < v.size(); ++j) {
@@ -58,19 +57,21 @@ void update_head(Input q, Input k, Input v, float decay, float beta, TensorView<
 auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w, DeltaState& state,
                std::span<DeltaGate> gates) -> Vector {
     Vector result(x.z.size());
-    delta_net_into(c, x, w, state, result, gates);
+    Vector mixed(x.qkv.size()), delta(c.state_dim);
+    delta_net_into(c, x, w, state, result, mixed, delta, gates);
     return result;
 }
 
 void delta_net_into(const ModelConfig& c, DeltaInputs x, DeltaParameters w, DeltaState& state,
-                    std::span<float> result, std::span<DeltaGate> gates) {
+                    std::span<float> result, std::span<float> mixed, std::span<float> delta,
+                    std::span<DeltaGate> gates) {
     const std::size_t dim = c.state_dim;
     const auto channels = x.qkv.size();
     const auto heads = c.value_heads;
-    if (result.size() != x.z.size() || dim == 0 || !c.key_heads || !heads || !c.conv_kernel ||
-        heads % c.key_heads != 0 || channels != c.conv_channels() ||
-        x.z.size() != c.value_width() || x.beta.size() != heads || x.alpha.size() != heads ||
-        w.kernel.size() != Shape{channels, c.conv_kernel}.numel() ||
+    if (mixed.size() != channels || delta.size() != dim || result.size() != x.z.size() ||
+        dim == 0 || !c.key_heads || !heads || !c.conv_kernel || heads % c.key_heads != 0 ||
+        channels != c.conv_channels() || x.z.size() != c.value_width() || x.beta.size() != heads ||
+        x.alpha.size() != heads || w.kernel.size() != Shape{channels, c.conv_kernel}.numel() ||
         (!gates.empty() && gates.size() != heads) || w.dt_bias.size() != heads ||
         w.decay_rate.size() != heads || w.norm.size() != dim) {
         throw std::invalid_argument("invalid DeltaNet input or weight shape");
@@ -81,7 +82,7 @@ void delta_net_into(const ModelConfig& c, DeltaInputs x, DeltaParameters w, Delt
     state.memory.resize(memory_shape.numel());
     const TensorView<float> memory{std::span{state.memory}, memory_shape};
 
-    auto mixed = causal_conv(x.qkv, w.kernel, c.conv_kernel, state.history);
+    causal_conv(x.qkv, w.kernel, c.conv_kernel, state.history, mixed);
     const Shape qk_shape{2, c.key_heads, dim};
     const TensorView<float> qk{std::span{mixed}.first(qk_shape.numel()), qk_shape};
     const auto q = qk.slice(0);
@@ -106,7 +107,7 @@ void delta_net_into(const ModelConfig& c, DeltaInputs x, DeltaParameters w, Delt
         auto head = output.slice(h).span();
         const auto z = gate.slice(h).span();
         update_head(q.slice(key_head).span(), k.slice(key_head).span(), v.slice(h).span(), decay,
-                    beta, memory.slice(h), head);
+                    beta, memory.slice(h), head, delta);
         cpu::rms_norm(head, w.norm, c.rms_epsilon);
         for (std::size_t j = 0; j < dim; ++j) {
             head[j] *= cpu::silu(z[j]);

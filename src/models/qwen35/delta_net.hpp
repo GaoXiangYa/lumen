@@ -20,7 +20,8 @@ struct DeltaParameters {
 };
 
 void delta_net_into(const ModelConfig& config, DeltaInputs x, DeltaParameters weights,
-                    DeltaState& state, std::span<float> result, std::span<DeltaGate> gates = {});
+                    DeltaState& state, std::span<float> result, std::span<float> mixed,
+                    std::span<float> delta, std::span<DeltaGate> gates = {});
 
 // One token. Projections are computed by the decoder layer.
 [[nodiscard]] auto delta_net(const ModelConfig& config, DeltaInputs x, DeltaParameters weights,

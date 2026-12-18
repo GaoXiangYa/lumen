@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backend.hpp"
+#include "memory_plan.hpp"
 #include "trace.hpp"
 
 #include <chrono>
@@ -28,7 +29,8 @@ struct CpuProfile {
 class CpuModel final : public Backend {
   public:
     explicit CpuModel(const std::filesystem::path& path, int threads = 1, CacheOptions cache = {},
-                      AttentionMode attention = AttentionMode::standard);
+                      AttentionMode attention = AttentionMode::standard, MemoryOptions memory = {},
+                      std::size_t score_capacity = 128);
     [[nodiscard]] static auto max_threads() noexcept -> int;
     ~CpuModel() override;
     CpuModel(CpuModel&&) noexcept;

@@ -2,6 +2,7 @@
 
 #include "backend.hpp"
 #include "device.hpp"
+#include "memory_plan.hpp"
 #include "trace.hpp"
 #include <filesystem>
 #include <functional>
@@ -18,6 +19,8 @@ struct ModelOptions {
     std::size_t prefill_chunk = 32;
     CacheOptions cache{};
     AttentionMode attention = AttentionMode::standard;
+    MemoryOptions memory{};
+    std::size_t score_capacity = 128; // initial standard-attention workspace, grows on demand
 };
 
 // A parsed, device-independent architecture. Inspect its graph before moving
@@ -30,6 +33,9 @@ class Model {
     // Optional structured view. Models without decoder blocks can keep text-only output.
     virtual void visit_graph(const GraphVisitor&) const {
         throw std::logic_error("this model does not expose a structured decoder graph");
+    }
+    virtual void visit_cpu_graph(const GraphVisitor& visitor, const ModelOptions&) const {
+        visit_graph(visitor);
     }
     [[nodiscard]] virtual auto
     create_backend(const ModelOptions& options) && -> std::unique_ptr<Backend> = 0;

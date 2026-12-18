@@ -24,7 +24,7 @@ Scratch 请求与节点输出同时存活，在输出之后依次放置，下一
 
 首次适配可能留下空洞。分别给出独立放置的临时值总量、同时存活的峰值和实际规划的区间上界，方便判断碎片。当前只覆盖单行连续 FP32，混合类型、并行执行与设备对齐需要新的约束。
 
-注意力内部临时数组、权重、嵌入、词表投影和长期缓存仍由各自模块管理。工作区在序列销毁时释放，不占用 KV 预算。
+CPU 序列为基址对齐额外预留至多一个对齐单位减去一个 float，规划字节数只统计可用区间。DeltaNet 复用卷积输出和单头修正向量，后者每个头清零。全注意力先把旋转后的 K 写入缓存，再用同址处理单头 Q。标准注意力先预留最多 128 个分数，超过容量时在绑定视图之前按需增长，所有同构全注意力层共享该序列的扩容布局。FlashAttention 仅需最多 32 个分数。权重、嵌入、词表投影和长期缓存仍由各自模块管理。工作区在序列销毁时释放，不占用 KV 预算。
 
 ## Testing
 
@@ -33,3 +33,5 @@ Scratch 请求与节点输出同时存活，在输出之后依次放置，下一
 `Trace.PlannedSpansShareOneArenaAcrossLayersButNeverAcrossSequences` 检查实际输出地址及重置复用。`DecoderLayer.SplitAndFusedProjectionsGiveTheSameFourLayers` 用 NaN 填充工作区后对照分离与融合投影。
 
 `debug_cli` 对照 `lumen memory` 的字节区间和 `lumen trace` 的实际工作区大小。HTML 每层只在首个位置保存一次规划，未完成的 Trace 不显示规划页。独立的静态报告可在前向失败时继续查看布局。
+
+`Trace.AlignedScratchAndGrowingScoresMatchDefaultAcrossResets` 以 64 B 对齐运行两种策略，检查分数容量、实际地址、跨页与重置后的逐层结果和 logits。

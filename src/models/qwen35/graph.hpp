@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model.hpp"
+#include <lumen/backend.hpp>
 #include <lumen/graph.hpp>
 #include <lumen/memory_plan.hpp>
 #include <string_view>
@@ -26,7 +27,8 @@ enum class Op {
 };
 using BlockGraph = ComputeGraph<Op>;
 [[nodiscard]] auto build_block(const ModelConfig& config, LayerKind kind) -> BlockGraph;
-[[nodiscard]] auto cpu_plan(const BlockGraph& graph) -> MemoryPlan;
+[[nodiscard]] auto cpu_plan(const BlockGraph& graph, const ModelConfig& c, AttentionMode mode,
+                            MemoryOptions options, std::size_t capacity) -> MemoryPlan;
 [[nodiscard]] auto op_name(Op op) -> std::string_view;
 
 } // namespace lumen::qwen35

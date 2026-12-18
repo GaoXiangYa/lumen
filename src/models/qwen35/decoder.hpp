@@ -45,24 +45,34 @@ struct TraceContext {
 
 // A sequence owns one scratch area, independent of its cache slots and snapshots.
 struct DecoderWorkspace {
-    cpu::Vector arena;
+    std::unique_ptr<float[]> storage;
+    std::span<float> arena;
+    void reserve(std::size_t count, std::size_t alignment);
+
+    // All full-attention blocks of this sequence share one shape and policy.
+    std::optional<MemoryPlan> expanded;
+    std::size_t expanded_capacity{};
     std::vector<cpu::Input> values;
 };
 
 class DecoderLayer {
   public:
-    DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind, BlockGraph&& graph)
-        : weights_{load_layer(reader, index, kind)}, graph_{std::move(graph)},
-          plan_{cpu_plan(graph_)} {}
+    DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind, BlockGraph&& graph,
+                 const ModelConfig& c, AttentionMode mode = AttentionMode::standard,
+                 MemoryOptions options = {}, std::size_t capacity = 128)
+        : weights_{load_layer(reader, index, kind)}, graph_{std::move(graph)}, mode_{mode},
+          capacity_{std::min<std::size_t>(capacity, c.max_context)},
+          plan_{cpu_plan(graph_, c, mode, options, capacity_)} {}
     [[nodiscard]] auto arena_size() const noexcept -> std::size_t { return plan_.arena_size(); }
     void forward(const ModelConfig& config, cpu::Input input, LayerState& state,
                  DecoderWorkspace& work, int threads = 1, CpuProfile* profile = nullptr,
-                 const CpuKvPages* pages = nullptr, AttentionMode mode = AttentionMode::standard,
-                 TraceContext trace = {}) const;
+                 const CpuKvPages* pages = nullptr, TraceContext trace = {}) const;
 
   private:
     HostWeights weights_;
     BlockGraph graph_;
+    AttentionMode mode_;
+    std::size_t capacity_;
     MemoryPlan plan_;
 };
 

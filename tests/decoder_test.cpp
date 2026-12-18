@@ -43,8 +43,8 @@ TEST(DecoderLayer, SplitAndFusedProjectionsGiveTheSameFourLayers) {
     for (std::size_t i = 0; i < c.layers.size(); ++i) {
         SCOPED_TRACE(i);
         LayerState one, two;
-        const DecoderLayer separate{split, i, c.layers[i], build_block(c, c.layers[i])},
-            combined{fused, i, c.layers[i], build_block(c, c.layers[i])};
+        const DecoderLayer separate{split, i, c.layers[i], build_block(c, c.layers[i]), c},
+            combined{fused, i, c.layers[i], build_block(c, c.layers[i]), c};
         separate.forward(c, x, one, work);
         // Recycled outputs may contain anything. Accumulators must clear their own spans.
         std::ranges::fill(work.arena, std::numeric_limits<float>::quiet_NaN());
@@ -61,7 +61,7 @@ TEST(DecoderLayer, RejectsWrongInputWidthBeforeWritingIntoTheArena) {
     const SampleFile file{Sample::decoder};
     WeightReader reader{file.path()};
     const auto c = read_config(reader.document());
-    const DecoderLayer layer{reader, 0, c.layers[0], build_block(c, c.layers[0])};
+    const DecoderLayer layer{reader, 0, c.layers[0], build_block(c, c.layers[0]), c};
     DecoderWorkspace work;
     LayerState state;
     EXPECT_THROW(layer.forward(c, cpu::Vector(c.hidden + 1), state, work), std::invalid_argument);
@@ -78,8 +78,8 @@ TEST(DecoderLayer, ZeroSublayersLeaveTheResidualStreamUnchanged) {
     const cpu::Vector x{1, 2, -1, 0};
     for (std::size_t i = 0; i < c.layers.size(); ++i) {
         LayerState state;
-        DecoderLayer{reader, i, c.layers[i], build_block(c, c.layers[i])}.forward(c, x, state,
-                                                                                  work);
+        DecoderLayer{reader, i, c.layers[i], build_block(c, c.layers[i]), c}.forward(c, x, state,
+                                                                                     work);
         EXPECT_EQ(state.hidden, x);
     }
 }

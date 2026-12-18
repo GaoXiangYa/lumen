@@ -28,7 +28,8 @@ struct AttentionInputs {
 
 void full_attention_into(const ModelConfig& config, AttentionInputs x, cpu::Input q_norm,
                          cpu::Input k_norm, KvState& state, std::span<float> output,
-                         const CpuKvPages* pages, AttentionMode mode);
+                         const CpuKvPages* pages, AttentionMode mode, std::span<float> keys,
+                         std::span<float> scores);
 
 // Normalize and rotate Q/K, append this position, then read the causal prefix.
 [[nodiscard]] auto full_attention(const ModelConfig& config, AttentionInputs x, cpu::Input q_norm,

@@ -165,6 +165,56 @@ TEST(Trace, PlannedSpansShareOneArenaAcrossLayersButNeverAcrossSequences) {
     EXPECT_EQ(b.logits(), saved);
 }
 
+TEST(Trace, AlignedScratchAndGrowingScoresMatchDefaultAcrossResets) {
+    const SampleFile file{Sample::decoder};
+    for (auto mode : {AttentionMode::standard, AttentionMode::flash}) {
+        CpuModel reference{file.path(), 1, {}, mode};
+        auto normal = reference.start_sequence();
+        for (auto strategy : {FitStrategy::first_fit, FitStrategy::best_fit}) {
+            CpuModel model{file.path(), 1, {.page_tokens = 2}, mode, {strategy, 64}, 2};
+            auto actual = model.start_sequence();
+            std::size_t capacity = 2;
+            for (int pass = 0; pass < 2; ++pass) {
+                normal.reset();
+                actual.reset();
+                for (TokenId id : {0U, 1U, 2U, 1U, 0U, 1U, 2U, 0U, 1U}) {
+                    normal.step(id);
+                    if (actual.position() == capacity)
+                        capacity *= 2;
+                    std::size_t scratchCount = 0;
+                    actual.trace_step(id, [&](const OperatorTrace& event) {
+                        const auto& p = *event.node.memory;
+                        const auto& v = p.value(event.node.id);
+                        EXPECT_EQ(p.options().strategy, strategy);
+                        EXPECT_EQ(p.options().alignment, 64U);
+                        if (v.storage == MemoryPlan::Storage::arena) {
+                            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(event.output.data()) % 64,
+                                      0U);
+                        }
+                        if (v.scratch.empty())
+                            return;
+                        ASSERT_EQ(v.scratch.size(), 2U);
+                        for (const auto& r : v.scratch) {
+                            EXPECT_EQ(r.offset % 16, 0U);
+                            EXPECT_LE(r.offset + r.width, p.arena_size());
+                            ++scratchCount;
+                        }
+                        if (event.node.op == "FullAttention") {
+                            EXPECT_EQ(v.scratch[1].width,
+                                      mode == AttentionMode::flash ? 16U : capacity);
+                        }
+                    });
+                    EXPECT_EQ(scratchCount, 8U);
+                    EXPECT_EQ(normal.logits(), actual.logits());
+                    for (std::size_t i = 0; i < actual.layer_count(); ++i)
+                        EXPECT_TRUE(
+                            std::ranges::equal(normal.layer(i).hidden, actual.layer(i).hidden));
+                }
+            }
+        }
+    }
+}
+
 TEST(Trace, FilterRunsDependenciesAndObserverFailureResetsSequence) {
     const SampleFile file{Sample::decoder};
     auto seq = CpuModel{file.path()}.start_sequence();

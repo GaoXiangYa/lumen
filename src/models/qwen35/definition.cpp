@@ -13,10 +13,13 @@ Definition::Definition(WeightReader reader)
         blocks.push_back(build_block(config, kind));
 }
 
-void Definition::visit_graph(const GraphVisitor& visitor) const {
+void Definition::visit_graph(const GraphVisitor& visitor) const { visit_cpu_graph(visitor, {}); }
+
+void Definition::visit_cpu_graph(const GraphVisitor& visitor, const ModelOptions& options) const {
     for (std::size_t layer = 0; layer < blocks.size(); ++layer) {
         const auto& graph = blocks[layer];
-        const auto plan = cpu_plan(graph);
+        const auto plan =
+            cpu_plan(graph, config, options.attention, options.memory, options.score_capacity);
         visitor({layer, 0, "input", graph.width(0), {}, &plan});
         std::size_t id = 0;
         for (const auto& node : graph.nodes())
