@@ -44,7 +44,8 @@ constexpr std::string_view usage =
 #endif
     "       lumen trace MODEL.gguf --ids ID,ID,... [--layers N] [--flash-attn on|off]\n"
     "  Trace: [--trace-ops] [--layer N] [--format text|json|html|chrome] [--check-finite]\n"
-    "         [--values] includes full tensors in JSON. Layer IDs start at 0.\n"
+    "         [--page-tokens N] sets the KV page size. Layer IDs start at 0.\n"
+    "         HTML includes state previews. --values adds outputs and state previews to JSON.\n"
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
     "       lumen project MODEL.gguf --hidden X,X,...\n"
     "       lumen generate MODEL.gguf --ids ID,ID,... [options]\n"
@@ -117,7 +118,7 @@ auto tokenize(const char* path, Args args) -> std::vector<lumen::TokenId> {
 
 struct ViewArgs {
     lumen::cli::ReportOptions report;
-    std::optional<std::size_t> layers;
+    std::optional<std::size_t> layers, page_tokens;
     lumen::cli::DeviceArgs device;
     bool ops = false;
 };
@@ -155,6 +156,8 @@ auto view_options(Args args, bool trace) -> ViewArgs {
                                        : "graph --format expects text, json, html or dot");
         } else if (flag == "--layer" && !report.layer) {
             report.layer = parse_number<std::uint32_t>(value, "--layer expects a zero-based index");
+        } else if (trace && flag == "--page-tokens" && !view.page_tokens) {
+            view.page_tokens = positive_number(value, "--page-tokens requires a positive integer");
         } else if (trace && flag == "--layers" && !view.layers) {
             view.layers = positive_number(value, "--layers requires a positive integer");
         } else if (!trace || flag != "--flash-attn" || !view.device.parse(flag, value)) {
@@ -201,7 +204,10 @@ void trace(const char* path, Args args, const lumen::cli::Diagnostics& log) {
     if (ids.empty())
         throw UsageError("trace needs at least one token");
 
-    lumen::CpuModel model{path, 1, {}, view.device.attention()};
+    lumen::CacheOptions cache;
+    if (view.page_tokens)
+        cache.page_tokens = *view.page_tokens;
+    lumen::CpuModel model{path, 1, cache, view.device.attention()};
     if (ids.size() > model.max_context())
         throw std::length_error("trace input exceeds context limit " +
                                 std::to_string(model.max_context()));

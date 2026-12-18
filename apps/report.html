@@ -57,16 +57,44 @@ svg{display:block;width:100%;max-width:592px;margin:auto}
 footer{margin-top:14px;color:var(--muted);font-size:13px}
 [hidden]{display:none!important}
 @media(max-width:880px){#layout{grid-template-columns:1fr}.pad,.head{padding:14px}.bar{grid-template-columns:1fr 20% 65px}}
+@history_css@
 </style>
 </head>
 <body>
 <header><div class="flex"><span class="logo">L</span><span class="brand">LUMEN</span><span id="mode"></span></div></header>
 <main>
-<div id="controls" class="flex"><h1>解码层实验室</h1><div class="flex">
+<div id="controls" class="flex"><div class="flex"><h1>解码层实验室</h1>
+<nav id="views" hidden><button id="graphView" aria-pressed="true">算子计算图</button><button id="stateView" aria-pressed="false">历史状态</button></nav>
+</div><div class="flex">
 <label id="posLabel">输入位置 <select id="pos"></select></label>
-<label>解码层 <select id="layer"></select></label>
+<label id="layerLabel">解码层 <select id="layer"></select></label>
 </div></div>
 <div id="problem" hidden></div>
+<section id="history" hidden>
+<div class="panel pad" id="timeline">
+<div class="flex">
+<button id="play" class="primary">▶ 播放</button>
+<button id="prev" aria-label="上一个位置">←</button>
+<input type="range" id="scrub" min="0" value="0" aria-label="输入位置">
+<button id="next" aria-label="下一个位置">→</button>
+<b id="progress"></b>
+</div>
+<div id="tokens"></div>
+</div>
+<div class="compare">
+<section class="panel" id="kv">
+<div class="head flex"><h2>KV Cache · 逐行追加</h2><div class="flex">
+<select id="kvLayer" aria-label="全注意力层"></select><select id="kvHead" aria-label="KV 头"></select></div></div>
+<div id="kvBody" class="pad"></div>
+</section>
+<section class="panel" id="delta">
+<div class="head flex"><h2>DeltaNet · 原地更新</h2><div class="flex">
+<select id="deltaLayer" aria-label="DeltaNet 层"></select><select id="deltaHead" aria-label="值头"></select></div></div>
+<div id="deltaBody" class="pad"></div>
+</section>
+</div>
+<p class="muted" id="legend"><i></i> 负值　零　正值　·　颜色按所选层和头的整段采样定标。字节数按单层 FP32 逻辑状态计算，未计入空闲页槽和临时缓冲区。</p>
+</section>
 <div id="layout">
 <section class="panel"><div class="head flex"><h2 id="block"></h2><small>点击节点查看详情 · 虚线为残差连接</small></div><div id="map"></div></section>
 <aside><section class="panel pad" id="detail">
@@ -238,6 +266,9 @@ if (!data.complete || failure) {
 }
 if (groups.size) showPosition();
 else $("layout").hidden=true;
+</script>
+<script>
+@history_js@
 </script>
 </body>
 </html>

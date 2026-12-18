@@ -43,6 +43,92 @@ void node_fields(std::ostream& out, const GraphNodeView& node) {
     out << ']';
 }
 
+// Previews are bounded per head and position. The browser reconstructs history
+// from append events, so exporting a long prompt never walks old KV pages.
+void number(std::ostream& out, double x) {
+    if (std::isfinite(x))
+        out << x;
+    else
+        out << "null";
+}
+
+void preview(std::ostream& out, std::span<const float> row) {
+    out << '[';
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (i)
+            out << ',';
+        number(out, row[i]);
+    }
+    out << ']';
+}
+
+void norm(std::ostream& out, std::span<const float> values) {
+    double sum = 0;
+    for (double x : values)
+        sum += x * x;
+    number(out, std::sqrt(sum));
+}
+
+void state_fields(std::ostream& out, const StateUpdate& update) {
+    constexpr std::size_t features = 8, side = 6;
+    if (std::holds_alternative<std::monostate>(update))
+        return;
+
+    const auto precision = out.precision(std::numeric_limits<float>::max_digits10);
+    if (const auto* kv = std::get_if<KvUpdate>(&update)) {
+        const auto dim = kv->keys.size() / kv->heads;
+        out << R"(,"state":{"kind":"kv","page_tokens":)" << kv->page_tokens << R"(,"dim":)" << dim
+            << R"(,"heads":[)";
+        for (std::size_t h = 0; h < kv->heads; ++h) {
+            if (h)
+                out << ',';
+            const auto k = kv->keys.subspan(h * dim, dim);
+            const auto v = kv->values.subspan(h * dim, dim);
+            out << R"({"k":)";
+            preview(out, k.first(std::min(features, dim)));
+            out << R"(,"v":)";
+            preview(out, v.first(std::min(features, dim)));
+            out << R"(,"k_l2":)";
+            norm(out, k);
+            out << R"(,"v_l2":)";
+            norm(out, v);
+            out << '}';
+        }
+    } else {
+        const auto& d = std::get<DeltaUpdate>(update);
+        out << R"(,"state":{"kind":"delta","channels":)" << d.channels << R"(,"dim":)" << d.dim
+            << R"(,"history":[)";
+        for (std::size_t offset = 0; offset < d.history.size(); offset += d.channels) {
+            if (offset)
+                out << ',';
+            preview(out, d.history.subspan(offset, std::min(features, d.channels)));
+        }
+        out << R"(],"heads":[)";
+        for (std::size_t h = 0; h < d.gates.size(); ++h) {
+            if (h)
+                out << ',';
+            const auto size = d.dim * d.dim;
+            const auto matrix = d.memory.subspan(h * size, size);
+            out << R"({"decay":)";
+            number(out, d.gates[h].decay);
+            out << R"(,"beta":)";
+            number(out, d.gates[h].beta);
+            out << R"(,"l2":)";
+            norm(out, matrix);
+            out << R"(,"matrix":[)";
+            const auto n = std::min(side, d.dim);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i)
+                    out << ',';
+                preview(out, matrix.subspan(i * d.dim, n));
+            }
+            out << "]}";
+        }
+    }
+    out << "]}";
+    out.precision(precision);
+}
+
 void stats_fields(std::ostream& out, const TensorStats& s) {
     const auto number = [&](double value) {
         if (s.finite)
@@ -166,17 +252,11 @@ void Report::observe(const OperatorTrace& event) {
         if (first_bad != values.end())
             out_ << R"(,"first_nonfinite":)" << first_bad - values.begin();
         if (options_.values) {
-            out_ << R"(,"values":[)";
-            for (std::size_t i = 0; i < values.size(); ++i) {
-                if (i)
-                    out_ << ',';
-                if (std::isfinite(values[i]))
-                    out_ << values[i];
-                else
-                    out_ << "null";
-            }
-            out_ << ']';
+            out_ << R"(,"values":)";
+            preview(out_, values);
         }
+        if (options_.format == "html" || options_.values)
+            state_fields(out_, event.state);
         out_ << (chrome ? "}}" : "}");
     }
     if (first_bad != values.end()) {
