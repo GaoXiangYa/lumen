@@ -122,6 +122,7 @@ struct Model final : Backend {
     Array embedding, output_norm;
     std::optional<Array> output;
     std::vector<Weights> layers;
+    std::vector<qwen35::BlockGraph> blocks;
 
     Model(WeightReader& reader, const Stream& stream, std::size_t chunk_size, CacheOptions limits,
           AttentionMode mode)
@@ -132,6 +133,8 @@ struct Model final : Backend {
           output_norm{to_device(reader.load("output_norm.weight"), {config.hidden}, stream)} {
         if (reader.document().find_tensor("output.weight"))
             output.emplace(table(reader, config, "output.weight", stream));
+        for (const auto kind : config.layers)
+            blocks.push_back(qwen35::build_block(config, kind));
         layers.reserve(config.layers.size());
         for (std::size_t i = 0; i < config.layers.size(); ++i)
             layers.push_back(
@@ -182,7 +185,7 @@ class Sequence final : public BackendSequence {
         while (!prompt.empty()) {
             const auto n = std::min(prompt.size(), chunk_);
             reserve_kv(position_ + n);
-            cuda::Input x = model_.embedding.view().slice(prompt.front()).reshape({1, c_.hidden});
+            auto x = model_.embedding.view().slice(prompt.front()).reshape({1, c_.hidden});
             if (n > 1) {
                 auto rows = embeddings_.view().strided_slice(0, 0, n);
                 for (std::size_t t = 0; t < n; ++t)
@@ -306,8 +309,8 @@ class Sequence final : public BackendSequence {
 
     // Prefill rows are consecutive positions of this sequence. Decode rows
     // instead name distinct sequences, each at its own current position.
-    auto forward(std::size_t layer, cuda::Input x,
-                 std::span<Sequence* const> owners = {}) -> cuda::Input {
+    auto forward(std::size_t layer, cuda::Output x,
+                 std::span<Sequence* const> owners = {}) -> cuda::Output {
         const auto& w = model_.layers[layer];
         const auto owner = [&](std::size_t t) -> Sequence& {
             return owners.empty() ? *this : *owners[t];
@@ -319,59 +322,91 @@ class Sequence final : public BackendSequence {
         const auto scratch = [n](Array& a, std::size_t width) {
             return a.view().strided_slice(0, 0, n * width).reshape({n, width});
         };
-        const auto norm = rows(norm_), hidden = rows(hidden_[layer]), residual = rows(residual_);
-        cuda::rms_norm(x, w.attn_norm.view(), norm, c_.rms_epsilon, stream_);
-        const auto attn = scratch(attention_, w.output.shape()[1]);
+        // The DAG supplies all input views. Only projections need a fresh
+        // destination. Add and SwiGLU consume their first operand in place.
+        const auto evaluate = [&](const qwen35::BlockGraph::Node& node, auto arg) -> cuda::Output {
+            using enum qwen35::Op;
+            const auto a = arg(0);
+            const auto linear = [&](const Array& matrix, cuda::Output result) {
+                project(matrix.view(), a, result);
+                return result;
+            };
+            switch (node.op) {
+            case attention_norm:
+            case post_norm: {
+                const auto norm = rows(norm_);
+                const auto& scale = node.op == attention_norm ? w.attn_norm : w.post_norm;
+                cuda::rms_norm(a, scale.view(), norm, c_.rms_epsilon, stream_);
+                return norm;
+            }
+            case qkv: {
+                const auto packed = scratch(packed_, node.width);
+                if (const auto* delta = std::get_if<Weights::Linear>(&w.attention))
+                    return linear(delta->qkv_gate, packed);
+                return linear(std::get<Weights::Full>(w.attention).qkv, packed);
+            }
+            case beta_alpha:
+                return linear(std::get<Weights::Linear>(w.attention).beta_alpha, rows(beta_alpha_));
+            case delta_net: {
+                const auto& delta_weights = std::get<Weights::Linear>(w.attention);
+                const auto attn = scratch(attention_, node.width);
+                const auto ba = arg(1);
+                const cuda::DeltaWeights weights{
+                    delta_weights.kernel.view(), delta_weights.dt_bias.view(),
+                    delta_weights.decay_rate.view(), delta_weights.norm.view()};
+                for (std::size_t t = 0; t < n; ++t) {
+                    auto& state = owner(t).slot_->layers[layer];
+                    cuda::DeltaState delta{std::nullopt, state.memory->view()};
+                    if (state.history)
+                        delta.history = state.history->view();
+                    cuda::delta_net(a.slice(t), ba.slice(t), weights, delta, attn.slice(t),
+                                    c_.key_heads, c_.rms_epsilon, stream_);
+                }
 
-        // Projections process the entire block. Recurrent and causal updates
-        // still consume positions in order on the same stream.
-        if (const auto* linear = std::get_if<Weights::Linear>(&w.attention)) {
-            const auto packed = scratch(packed_, linear->qkv_gate.shape()[0]);
-            const auto ba = rows(beta_alpha_);
-            project(linear->qkv_gate.view(), norm, packed);
-            project(linear->beta_alpha.view(), norm, ba);
-            const cuda::DeltaWeights weights{linear->kernel.view(), linear->dt_bias.view(),
-                                             linear->decay_rate.view(), linear->norm.view()};
-            for (std::size_t t = 0; t < n; ++t) {
-                auto& state = owner(t).slot_->layers[layer];
-                cuda::DeltaState delta{std::nullopt, state.memory->view()};
-                if (state.history)
-                    delta.history = state.history->view();
-                cuda::delta_net(packed.slice(t), ba.slice(t), weights, delta, attn.slice(t),
-                                c_.key_heads, c_.rms_epsilon, stream_);
+                return attn;
             }
-        } else {
-            const auto& full = std::get<Weights::Full>(w.attention);
-            const auto packed = scratch(packed_, full.qkv.shape()[0]);
-            project(full.qkv.view(), norm, packed);
-            for (std::size_t t = 0; t < n;) {
-                auto& seq = owner(t);
-                const auto position = owners.empty() ? position_ + t : seq.position_;
-                // A prefill block can share K/V reads, but writes must stay on
-                // one page. Decode rows always have independent page tables.
-                const auto page = model_.cache.layout.tokens;
-                const auto count = owners.empty() && model_.attention == AttentionMode::flash
-                                       ? std::min(n - t, page - position % page)
-                                       : 1;
-                cuda::full_attention(packed.strided_slice(0, t, count), full.q_norm.view(),
-                                     full.k_norm.view(), seq.kv(layer, position),
-                                     attn.strided_slice(0, t, count), position, c_.rotary_dim,
-                                     c_.rope_base, c_.rms_epsilon, stream_);
-                t += count;
+            case full_attention: {
+                const auto& full = std::get<Weights::Full>(w.attention);
+                const auto attn = scratch(attention_, node.width);
+                for (std::size_t t = 0; t < n;) {
+                    auto& seq = owner(t);
+                    const auto position = owners.empty() ? position_ + t : seq.position_;
+                    // A prefill block can share K/V reads, but writes must stay on
+                    // one page. Decode rows always have independent page tables.
+                    const auto page = model_.cache.layout.tokens;
+                    const auto count = owners.empty() && model_.attention == AttentionMode::flash
+                                           ? std::min(n - t, page - position % page)
+                                           : 1;
+                    cuda::full_attention(a.strided_slice(0, t, count), full.q_norm.view(),
+                                         full.k_norm.view(), seq.kv(layer, position),
+                                         attn.strided_slice(0, t, count), position, c_.rotary_dim,
+                                         c_.rope_base, c_.rms_epsilon, stream_);
+                    t += count;
+                }
+
+                return attn;
             }
-        }
-        project(w.output.view(), attn, residual);
-        cuda::binary(cuda::Binary::add, residual, x, residual, stream_);
-        cuda::rms_norm(residual, w.post_norm.view(), norm, c_.rms_epsilon, stream_);
-        const auto gate = rows(gate_), up = rows(up_);
-        project(w.gate.view(), norm, gate);
-        project(w.up.view(), norm, up);
-        cuda::binary(cuda::Binary::swiglu, gate, up, gate, stream_);
-        project(w.down.view(), gate, hidden);
-        cuda::binary(cuda::Binary::add, hidden, residual, hidden, stream_);
-        return hidden;
+            case attention_output:
+                return linear(w.output, rows(residual_));
+            case gate:
+                return linear(w.gate, rows(gate_));
+            case up:
+                return linear(w.up, rows(up_));
+            case down:
+                return linear(w.down, rows(hidden_[layer]));
+            case swiglu:
+            case attention_residual:
+            case ffn_residual:
+                cuda::binary(node.op == swiglu ? cuda::Binary::swiglu : cuda::Binary::add, a,
+                             arg(1), a, stream_);
+                return a;
+            }
+            throw std::logic_error("unknown CUDA graph operation");
+        };
+        return model_.blocks[layer].run(x, values_, evaluate);
     }
 
+    std::vector<cuda::Output> values_;
     Model& model_;
     const Config& c_;
     std::size_t chunk_;
@@ -409,7 +444,7 @@ void Model::decode_batch(std::span<const DecodeInput> rows) {
     auto inputs = work.embeddings_.view().strided_slice(0, 0, rows.size());
     for (std::size_t row = 0; row < rows.size(); ++row)
         cuda::copy(inputs.slice(row), embedding.view().slice(rows[row].token), work.stream_);
-    cuda::Input x = inputs;
+    auto x = inputs;
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
         x = work.forward(layer, x, owners);
         // Preserve each sequence's most recent hidden vector for logits and
