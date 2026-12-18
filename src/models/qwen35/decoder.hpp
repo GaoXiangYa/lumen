@@ -37,13 +37,19 @@ using HostWeights = LayerWeights<Tensor<float>, cpu::Vector>;
 [[nodiscard]] auto load_layer(WeightReader& reader, std::size_t index,
                               LayerKind kind) -> HostWeights;
 
+struct TraceContext {
+    std::size_t position, layer;
+    TokenId token;
+    const TraceObserver* observer;
+};
+
 class DecoderLayer {
   public:
     DecoderLayer(WeightReader& reader, std::size_t index, LayerKind kind, BlockGraph&& graph)
         : weights_{load_layer(reader, index, kind)}, graph_{std::move(graph)} {}
     void forward(const ModelConfig& config, cpu::Input input, LayerState& state, int threads = 1,
                  CpuProfile* profile = nullptr, const CpuKvPages* pages = nullptr,
-                 AttentionMode mode = AttentionMode::standard) const;
+                 AttentionMode mode = AttentionMode::standard, TraceContext trace = {}) const;
 
   private:
     HostWeights weights_;

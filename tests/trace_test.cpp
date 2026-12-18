@@ -1,0 +1,109 @@
+#include "sample_file.hpp"
+#include <array>
+#include <lumen/cpu_model.hpp>
+#include <lumen/model.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <string>
+
+namespace lumen::test {
+namespace {
+TEST(Trace, StatisticsExcludeNonfiniteValuesAndUsePopulationVariance) {
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto s = tensor_stats(std::array{-3.F, 4.F, inf, -inf, std::nanf("")});
+    EXPECT_EQ(s.finite, 2U);
+    EXPECT_EQ(s.nan, 1U);
+    EXPECT_EQ(s.pos_inf, 1U);
+    EXPECT_EQ(s.neg_inf, 1U);
+    EXPECT_EQ(s.min, -3);
+    EXPECT_EQ(s.max, 4);
+    EXPECT_EQ(s.mean, .5);
+    EXPECT_EQ(s.stddev, 3.5);
+    EXPECT_EQ(s.l2, 5);
+    EXPECT_EQ(tensor_stats(std::array{inf}).finite, 0U);
+    EXPECT_EQ(tensor_stats({}).finite, 0U);
+}
+
+TEST(Trace, ObservesEveryActualValueBeforeReuseWithoutChangingLogits) {
+    const SampleFile file{Sample::decoder};
+    auto model = builtin_models().load(file.path());
+    struct Saved {
+        std::size_t layer, id;
+        std::string op;
+        std::size_t width;
+        std::vector<std::size_t> inputs;
+    };
+    std::vector<Saved> nodes;
+    model->visit_graph([&](const GraphNodeView& node) {
+        nodes.push_back({node.layer,
+                         node.id,
+                         std::string(node.op),
+                         node.width,
+                         {node.inputs.begin(), node.inputs.end()}});
+    });
+    CpuModel cpu{file.path()};
+    auto normal = cpu.start_sequence();
+    auto traced = cpu.start_sequence();
+    for (TokenId token : {1U, 0U, 2U}) {
+        normal.step(token);
+        std::size_t next = 0;
+        std::vector<float> gate, up;
+        traced.trace_step(token, [&](const OperatorTrace& event) {
+            ASSERT_LT(next, nodes.size());
+            const auto& node = nodes[next++];
+            EXPECT_EQ(event.position, normal.position() - 1);
+            EXPECT_EQ(event.token, token);
+            EXPECT_EQ(event.node.layer, node.layer);
+            EXPECT_EQ(event.node.id, node.id);
+            EXPECT_EQ(event.node.op, node.op);
+            EXPECT_EQ(event.output.size(), node.width);
+            EXPECT_TRUE(std::ranges::equal(node.inputs, event.node.inputs));
+            EXPECT_GE(event.elapsed.count(), 0);
+            if (node.op == "Linear(gate)")
+                gate.assign(event.output.begin(), event.output.end());
+            if (node.op == "Linear(up)")
+                up.assign(event.output.begin(), event.output.end());
+            if (node.op == "SwiGLU") {
+                ASSERT_EQ(gate.size(), node.width);
+                ASSERT_EQ(up.size(), node.width);
+                for (std::size_t i = 0; i < node.width; ++i)
+                    EXPECT_NEAR(event.output[i], gate[i] / (1.F + std::exp(-gate[i])) * up[i],
+                                1e-5);
+            }
+        });
+        EXPECT_EQ(next, nodes.size());
+        EXPECT_EQ(normal.logits(), traced.logits());
+    }
+}
+
+TEST(Trace, FilterRunsDependenciesAndObserverFailureResetsSequence) {
+    const SampleFile file{Sample::decoder};
+    auto seq = CpuModel{file.path()}.start_sequence();
+    seq.step(0);
+    EXPECT_THROW(seq.trace_step(1, [](const auto&) {}, 4), std::out_of_range);
+    EXPECT_EQ(seq.position(), 1U);
+    try {
+        seq.trace_step(
+            1,
+            [](const OperatorTrace& event) {
+                EXPECT_EQ(event.node.layer, 3U);
+                if (event.node.op == "FullAttention")
+                    throw std::invalid_argument("sample failure");
+            },
+            3);
+        FAIL() << "expected a nested exception";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(
+            std::string{error.what()}.find("position=1 token=1 layer=3 node=%3 op=FullAttention"),
+            std::string::npos);
+        EXPECT_THROW(std::rethrow_if_nested(error), std::invalid_argument);
+    }
+    EXPECT_EQ(seq.position(), 0U);
+    EXPECT_TRUE(seq.layer(0).hidden.empty());
+    seq.step(0);
+    EXPECT_EQ(seq.position(), 1U);
+}
+} // namespace
+} // namespace lumen::test

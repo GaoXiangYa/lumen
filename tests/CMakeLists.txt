@@ -3,6 +3,7 @@ target_compile_features(gguf_sample PUBLIC cxx_std_20)
 
 add_executable(lumen_tests
     tensor_test.cpp
+    trace_test.cpp
     cache_test.cpp
     broadcast_test.cpp
     evaluation_test.cpp

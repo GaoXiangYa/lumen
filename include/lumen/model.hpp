@@ -2,10 +2,12 @@
 
 #include "backend.hpp"
 #include "device.hpp"
+#include "trace.hpp"
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
 #include <map>
+#include <stdexcept>
 
 namespace lumen {
 class WeightReader;
@@ -25,6 +27,10 @@ class Model {
     virtual ~Model() = default;
     [[nodiscard]] virtual auto layer_count() const noexcept -> std::size_t = 0;
     virtual void print_graph(std::ostream& out) const = 0;
+    // Optional structured view. Models without decoder blocks can keep text-only output.
+    virtual void visit_graph(const GraphVisitor&) const {
+        throw std::logic_error("this model does not expose a structured decoder graph");
+    }
     [[nodiscard]] virtual auto
     create_backend(const ModelOptions& options) && -> std::unique_ptr<Backend> = 0;
 };

@@ -13,6 +13,16 @@ Definition::Definition(WeightReader reader)
         blocks.push_back(build_block(config, kind));
 }
 
+void Definition::visit_graph(const GraphVisitor& visitor) const {
+    for (std::size_t layer = 0; layer < blocks.size(); ++layer) {
+        const auto& graph = blocks[layer];
+        visitor({layer, 0, "input", graph.width(0), {}});
+        std::size_t id = 0;
+        for (const auto& node : graph.nodes())
+            visitor({layer, ++id, op_name(node.op), node.width, node.inputs});
+    }
+}
+
 void Definition::print_graph(std::ostream& out) const {
     out << "qwen35 | " << blocks.size() << " decoder blocks\n"
         << "Embedding [" << config.hidden << "]\n";

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backend.hpp"
+#include "trace.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -81,6 +82,10 @@ class CpuSequence final : public BackendSequence {
 
     void step(TokenId id) override { step(id, nullptr); }
     void step(TokenId id, CpuProfile* profile);
+    // Synchronous, CPU-only. Do not re-enter the sequence from the observer.
+    // A throwing observer aborts the step and resets all sequence state.
+    void trace_step(TokenId id, const TraceObserver& observer,
+                    std::optional<std::size_t> layer = {});
     // Project the latest position on demand, without changing the residual stream
     // or caches. Requires a full sequence and at least one successful step.
     [[nodiscard]] auto logits() const -> std::vector<float> override;
@@ -91,6 +96,8 @@ class CpuSequence final : public BackendSequence {
 
   private:
     friend class CpuModel;
+    void step_impl(TokenId id, CpuProfile* profile, const TraceObserver* observer,
+                   std::optional<std::size_t> layer);
     auto checkpoint_interval() const noexcept -> std::size_t override;
     auto restore_prefix(std::span<const TokenId> prompt) -> std::size_t override;
     void save_prefix(std::span<const TokenId> ids) override;

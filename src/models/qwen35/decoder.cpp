@@ -1,6 +1,7 @@
 #include "decoder.hpp"
 #include "backends/cpu/profile.hpp"
 
+#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -85,7 +86,8 @@ auto load_layer(WeightReader& reader, std::size_t index, LayerKind kind) -> Host
 }
 
 void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& state, int threads,
-                           CpuProfile* profile, const CpuKvPages* pages, AttentionMode mode) const {
+                           CpuProfile* profile, const CpuKvPages* pages, AttentionMode mode,
+                           TraceContext trace) const {
     cpu::StageTimer timer{profile};
     cpu::Vector normalized, packed, ba, attention, residual, gate, up;
     const auto& w = weights_;
@@ -164,7 +166,42 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
         throw std::logic_error("unknown CPU graph operation");
     };
     std::vector<cpu::Input> values;
-    const auto result = graph_.run(input, values, evaluate);
+    // Capture the value before its next consumer can reuse the same storage.
+    // No clock reads, statistics or output copies on the ordinary path.
+    using Clock = OperatorTrace::Clock;
+    std::size_t id = 0;
+    const auto run = [&](const BlockGraph::Node& node, auto arg) {
+        ++id;
+        const auto start = trace.observer ? Clock::now() : Clock::time_point{};
+        const auto output = evaluate(node, arg);
+        if (trace.observer) {
+            const auto elapsed = Clock::now() - start;
+            (*trace.observer)({trace.position,
+                               trace.token,
+                               {trace.layer, id, op_name(node.op), node.width, node.inputs},
+                               output,
+                               start,
+                               elapsed});
+        }
+        return output;
+    };
+    cpu::Input result;
+    try {
+        if (trace.observer)
+            (*trace.observer)({trace.position,
+                               trace.token,
+                               {trace.layer, 0, "input", input.size(), {}},
+                               input,
+                               Clock::now(),
+                               {}});
+        result = graph_.run(input, values, run);
+    } catch (const std::exception&) {
+        const auto name = id ? op_name(graph_.nodes()[id - 1].op) : "input";
+        std::throw_with_nested(std::runtime_error(
+            "CPU position=" + std::to_string(trace.position) +
+            " token=" + std::to_string(trace.token) + " layer=" + std::to_string(trace.layer) +
+            " node=%" + std::to_string(id) + " op=" + std::string{name}));
+    }
     if (result.data() != state.hidden.data())
         state.hidden.assign(result.begin(), result.end());
 }

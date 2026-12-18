@@ -8,6 +8,7 @@ namespace lumen::qwen35 {
 struct Definition final : Model {
     explicit Definition(WeightReader reader);
     auto layer_count() const noexcept -> std::size_t override { return blocks.size(); }
+    void visit_graph(const GraphVisitor& visitor) const override;
     void print_graph(std::ostream& out) const override;
     auto create_backend(const ModelOptions& options) && -> std::unique_ptr<Backend> override;
 

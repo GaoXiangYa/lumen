@@ -231,7 +231,19 @@ void CpuSequence::reset() noexcept {
     impl_->position = 0;
 }
 
-void CpuSequence::step(TokenId id, CpuProfile* profile) {
+void CpuSequence::step(TokenId id, CpuProfile* profile) { step_impl(id, profile, nullptr, {}); }
+
+void CpuSequence::trace_step(TokenId id, const TraceObserver& observer,
+                             std::optional<std::size_t> layer) {
+    if (!observer)
+        throw std::invalid_argument("trace requires an observer");
+    if (layer && *layer >= layer_count())
+        throw std::out_of_range("trace layer outside sequence");
+    step_impl(id, nullptr, &observer, layer);
+}
+
+void CpuSequence::step_impl(TokenId id, CpuProfile* profile, const TraceObserver* observer,
+                            std::optional<std::size_t> layer) {
     auto& model = *impl_->model;
     if (position() >= model.config.max_context) {
         throw std::length_error("sequence context exhausted");
@@ -247,8 +259,9 @@ void CpuSequence::step(TokenId id, CpuProfile* profile) {
         for (std::size_t i = 0; i < layer_count(); ++i) {
             auto& state = impl_->slot->layers[i];
             const auto pages = impl_->view(i);
-            model.layers[i].forward(model.config, input, state, model.threads, profile, &pages,
-                                    model.attention);
+            model.layers[i].forward(
+                model.config, input, state, model.threads, profile, &pages, model.attention,
+                {position(), i, id, !layer || *layer == i ? observer : nullptr});
             input = state.hidden;
         }
     } catch (...) {
