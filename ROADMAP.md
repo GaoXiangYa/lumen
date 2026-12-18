@@ -15,6 +15,7 @@
 - M5 支持[分步生成、连续批处理和 CUDA 批量解码](README.md#m5-多请求推理)，保留同步单请求和独立会话接口。
 - M6 默认启用分页和状态池，可按模型选择[前缀快照与内存预算](README.md#m6-分页缓存与前缀复用)。
 - CPU、单卡 CUDA 均可通过 `--flash-attn on|off` 切换[手写 FlashAttention](bench/flash-attention.md)，默认关闭。保留标准全注意力路径作为数值和性能对照。
+- [模型与计算图](examples/graph-model.md)已接入 GGUF 架构分派、CPU 和 CUDA 解码层。用 `lumen graph` 查看依赖，用独立的课堂示例练习自定义算子和模型注册。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序

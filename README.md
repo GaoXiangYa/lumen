@@ -4,6 +4,8 @@ Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从�
 
 **已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持[手写 FlashAttention](#手写-flashattention)、[多请求调度与批量解码](#m5-多请求推理)、[分页缓存与前缀复用](#m6-分页缓存与前缀复用)，保留前四层跟踪实验。
 
+想学习如何新增模型，可以直接从[模型与计算图实验](examples/graph-model.md)开始。只需 CPU 和测试生成的微型 GGUF。
+
 ## 直接对话
 
 默认构建会生成 [lumen-cli](apps/lumen-cli.cpp)。启动后在 `>` 后输入问题，按回车发送。模型生成文字后，终端会立即显示完整的 UTF-8 字符。下面的路径换成自己的 GGUF 文件即可。
@@ -707,6 +709,19 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。当前 CPU 和 CUDA 后端均使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配按整页计算。[4096 个位置的 CUDA 实验](eval/README.md#单卡-cuda-对照)同时记录了进程显存用量。
 
+## 模型与计算图
+
+```sh
+# 生成微型 GGUF，查看 Qwen3.5 逐层依赖，再运行独立的三词元课堂模型
+ctest --test-dir build -R '^make_fixtures$' --output-on-failure
+./build/lumen graph build/tests/deep.gguf
+./build/lumen-graph-example build/tests/classroom.gguf
+```
+
+[ModelRegistry](include/lumen/model.hpp) 按 GGUF 的 `general.architecture` 选择模型。内置架构目前仅有 `qwen35`。输入 token ID 的生成、聊天、评测和基准使用统一加载入口。`lumen graph` 直接读取模型定义，打印解码层的算子、输入 ID 和输出宽度，无需创建设备后端。
+
+[ComputeGraph](include/lumen/graph.hpp) 在构建时检查依赖，执行时按拓扑顺序调用后端算子。每层的 `%0` 是输入，最后一个节点产生该层的输出。Embedding 和按需执行的词表投影位于解码层图之外。详见[接入新模型的完整示例](examples/graph-model.md)。
+
 ## 模块与所有权
 
 按数据流组织代码。`Session` 与多请求调度器共用一套分步生成逻辑。
@@ -718,7 +733,7 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | `src/chat/` | 从 GGUF 加载模板，使用 Minja 渲染消息。公共接口不依赖第三方类型 |
 | `src/tokenizer/` | 从 GGUF 构建分词器，负责文本与 ID 转换。聊天模板和停止策略单独处理 |
 | `src/core/` | `Buffer` 拥有内存，`TensorView` 借用数据并记录形状、布局、类型和设备。只实现模型用到的操作 |
-| `src/models/qwen35/` | 将 GGUF 映射为 `ModelConfig` 和只读 `Weights`，用普通 C++ 函数表达解码层和前向流程 |
+| `src/models/qwen35/` | 解析模型配置和权重，构建 CPU 与 CUDA 共用的[解码层计算图](src/models/qwen35/graph.cpp)，分别绑定后端算子 |
 | `src/backends/cpu/`、`src/backends/cuda/` | 共享算子语义和形状约定。CPU 保留朴素参考实现，CUDA 的矩阵乘、归约、注意力与逐元素运算都使用手写 kernel |
 | `src/runtime/` | `Engine` 和各个 `Session` 共享 `Backend`，每个会话独占一个 `BackendSequence`。序列管理位置、KV、卷积和递推状态。[采样模块](src/runtime/sampler.cpp)根据后端返回的 logits 选择下一个 ID |
 | `tests/`、`examples/`、`bench/` | 小张量单测、真实模型对照、逐层跟踪示例和分阶段性能测量 |
