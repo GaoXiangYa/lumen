@@ -91,6 +91,9 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
     cpu::StageTimer timer{profile};
     cpu::Vector normalized, packed, ba, attention, residual, gate, up;
     const auto& w = weights_;
+    std::vector<DeltaGate> gates;
+    if (trace.observer && std::holds_alternative<HostWeights::Linear>(w.attention))
+        gates.resize(c.value_heads);
     // Only values whose last consumer has run may be overwritten. In this
     // graph each Add and SwiGLU consumes its first input for the last time.
     const auto binary = [](auto op, cpu::Vector& dst, cpu::Input a, cpu::Input b) -> cpu::Input {
@@ -127,7 +130,7 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
                                   {a.first(c.conv_channels()), a.last(c.value_width()),
                                    b.first(c.value_heads), b.last(c.value_heads)},
                                   {linear.kernel, linear.dt_bias, linear.decay_rate, linear.norm},
-                                  state.delta);
+                                  state.delta, gates);
             timer.lap(&CpuProfile::delta_net);
             return attention;
         }
@@ -176,12 +179,21 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
         const auto output = evaluate(node, arg);
         if (trace.observer) {
             const auto elapsed = Clock::now() - start;
+            StateUpdate update;
+            if (node.op == Op::delta_net) {
+                update = DeltaUpdate{state.delta.history, state.delta.memory, gates,
+                                     static_cast<std::size_t>(c.conv_channels()), c.state_dim};
+            } else if (node.op == Op::full_attention && pages) {
+                update = KvUpdate{pages->row(pages->position, 0), pages->row(pages->position, 1),
+                                  c.kv_heads, pages->tokens};
+            }
             (*trace.observer)({trace.position,
                                trace.token,
                                {trace.layer, id, op_name(node.op), node.width, node.inputs},
                                output,
                                start,
-                               elapsed});
+                               elapsed,
+                               update});
         }
         return output;
     };

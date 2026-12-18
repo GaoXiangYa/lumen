@@ -55,15 +55,16 @@ void update_head(Input q, Input k, Input v, float decay, float beta, TensorView<
 }
 } // namespace
 
-auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w,
-               DeltaState& state) -> Vector {
+auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w, DeltaState& state,
+               std::span<DeltaGate> gates) -> Vector {
     const std::size_t dim = c.state_dim;
     const auto channels = x.qkv.size();
     const auto heads = c.value_heads;
     if (dim == 0 || !c.key_heads || !heads || !c.conv_kernel || heads % c.key_heads != 0 ||
         channels != c.conv_channels() || x.z.size() != c.value_width() || x.beta.size() != heads ||
         x.alpha.size() != heads || w.kernel.size() != Shape{channels, c.conv_kernel}.numel() ||
-        w.dt_bias.size() != heads || w.decay_rate.size() != heads || w.norm.size() != dim) {
+        (!gates.empty() && gates.size() != heads) || w.dt_bias.size() != heads ||
+        w.decay_rate.size() != heads || w.norm.size() != dim) {
         throw std::invalid_argument("invalid DeltaNet input or weight shape");
     }
     const Shape memory_shape{heads, dim, dim};
@@ -91,10 +92,13 @@ auto delta_net(const ModelConfig& c, DeltaInputs x, DeltaParameters w,
         // heads and four V heads the corresponding K indices are 0, 1, 0, 1.
         const auto key_head = h % c.key_heads;
         const auto decay = std::exp(w.decay_rate[h] * cpu::softplus(x.alpha[h] + w.dt_bias[h]));
+        const float beta = cpu::sigmoid(x.beta[h]);
+        if (!gates.empty())
+            gates[h] = {decay, beta};
         auto head = output.slice(h).span();
         const auto z = gate.slice(h).span();
         update_head(q.slice(key_head).span(), k.slice(key_head).span(), v.slice(h).span(), decay,
-                    cpu::sigmoid(x.beta[h]), memory.slice(h), head);
+                    beta, memory.slice(h), head);
         cpu::rms_norm(head, w.norm, c.rms_epsilon);
         for (std::size_t j = 0; j < dim; ++j) {
             head[j] *= cpu::silu(z[j]);

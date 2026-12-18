@@ -7,6 +7,7 @@
 #include <functional>
 #include <span>
 #include <string_view>
+#include <variant>
 
 namespace lumen {
 
@@ -20,6 +21,25 @@ struct GraphNodeView {
 };
 using GraphVisitor = std::function<void(const GraphNodeView&)>;
 
+// Post-update state is borrowed for the same callback as the operator output.
+// A KV event exposes only the appended [kv head, feature] row from each plane.
+struct KvUpdate {
+    std::span<const float> keys, values;
+    std::size_t heads, page_tokens;
+};
+
+struct DeltaGate {
+    float decay, beta;
+};
+
+struct DeltaUpdate {
+    std::span<const float> history;   // [kernel - 1, channels], oldest first
+    std::span<const float> memory;    // [value head, key feature, value feature]
+    std::span<const DeltaGate> gates; // one per value head
+    std::size_t channels, dim;
+};
+using StateUpdate = std::variant<std::monostate, KvUpdate, DeltaUpdate>;
+
 struct OperatorTrace {
     using Clock = std::chrono::steady_clock;
     std::size_t position;
@@ -28,6 +48,7 @@ struct OperatorTrace {
     std::span<const float> output;
     Clock::time_point start;
     Clock::duration elapsed;
+    StateUpdate state{};
 };
 using TraceObserver = std::function<void(const OperatorTrace&)>;
 

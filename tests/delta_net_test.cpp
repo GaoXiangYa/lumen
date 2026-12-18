@@ -25,7 +25,10 @@ TEST(DeltaNet, KeepsRawHistoryAndDecaysBeforeComputingPredictionError) {
     const Vector first{1, 1, 1}, second{0, 0, 0};
     const float v = 0.73105858F;
     const float k = v / std::sqrt(v * v + c.rms_epsilon);
-    const auto y = delta_net(c, {first, ones, zeros, zeros}, params, state);
+    DeltaGate gate{};
+    const auto y = delta_net(c, {first, ones, zeros, zeros}, params, state, {&gate, 1});
+    EXPECT_FLOAT_EQ(gate.decay, 0.5F);
+    EXPECT_FLOAT_EQ(gate.beta, 0.5F);
     EXPECT_EQ(state.history, first);
     const auto s = k * 0.5F * v;
     ASSERT_EQ(state.memory.size(), 1U);

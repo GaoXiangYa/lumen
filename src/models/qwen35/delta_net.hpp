@@ -2,6 +2,7 @@
 
 #include "backends/cpu/ops.hpp"
 #include "model.hpp"
+#include <lumen/trace.hpp>
 
 namespace lumen::qwen35 {
 
@@ -20,6 +21,6 @@ struct DeltaParameters {
 
 // One token. Projections are computed by the decoder layer.
 [[nodiscard]] auto delta_net(const ModelConfig& config, DeltaInputs x, DeltaParameters weights,
-                             DeltaState& state) -> cpu::Vector;
+                             DeltaState& state, std::span<DeltaGate> gates = {}) -> cpu::Vector;
 
 } // namespace lumen::qwen35

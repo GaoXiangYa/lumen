@@ -78,6 +78,47 @@ TEST(Trace, ObservesEveryActualValueBeforeReuseWithoutChangingLogits) {
     }
 }
 
+TEST(Trace, StateUpdatesMatchIndependentSequenceAcrossPagesAndReset) {
+    const SampleFile file{Sample::decoder};
+    for (auto mode : {AttentionMode::standard, AttentionMode::flash}) {
+        CpuModel cpu{file.path(), 1, {.page_tokens = 2}, mode};
+        auto reference = cpu.start_sequence();
+        auto traced = cpu.start_sequence();
+        for (int pass = 0; pass < 2; ++pass) {
+            for (TokenId token : {0U, 1U, 2U, 1U, 0U}) {
+                reference.step(token);
+                std::size_t updates = 0;
+                traced.trace_step(token, [&](const OperatorTrace& e) {
+                    const auto layer = reference.layer(e.node.layer);
+                    if (e.node.op == "FullAttention") {
+                        const auto& kv = std::get<KvUpdate>(e.state);
+                        EXPECT_EQ(kv.page_tokens, 2U);
+                        EXPECT_EQ(kv.heads, 1U);
+                        ASSERT_EQ(kv.keys.size(), 2U);
+                        EXPECT_TRUE(std::ranges::equal(kv.keys, layer.keys.last(2)));
+                        EXPECT_TRUE(std::ranges::equal(kv.values, layer.values.last(2)));
+                        ++updates;
+                    } else if (e.node.op == "DeltaNet") {
+                        const auto& d = std::get<DeltaUpdate>(e.state);
+                        EXPECT_EQ(d.dim, 2U);
+                        EXPECT_EQ(d.channels, 8U);
+                        EXPECT_EQ(d.gates.size(), 2U);
+                        EXPECT_TRUE(std::ranges::equal(d.history, layer.convolution));
+                        EXPECT_TRUE(std::ranges::equal(d.memory, layer.recurrent));
+                        ++updates;
+                    } else {
+                        EXPECT_TRUE(std::holds_alternative<std::monostate>(e.state));
+                    }
+                });
+                EXPECT_EQ(updates, reference.layer_count());
+                EXPECT_EQ(traced.logits(), reference.logits());
+            }
+            reference.reset();
+            traced.reset();
+        }
+    }
+}
+
 TEST(Trace, FilterRunsDependenciesAndObserverFailureResetsSequence) {
     const SampleFile file{Sample::decoder};
     auto seq = CpuModel{file.path()}.start_sequence();
