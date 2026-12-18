@@ -729,9 +729,13 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 ctest --test-dir build -R '^make_fixtures$' --output-on-failure
 ./build/lumen memory build/tests/deep.gguf --layer 0
 ./build/lumen memory build/tests/deep.gguf --format html > build/memory.html
+./build/lumen trace build/tests/deep.gguf --ids 0,1,2 --strategy best-fit --alignment 64 \
+    --format html > build/trace-memory.html
 ```
 
-打开报告，逐步查看哪些节点仍需保留、哪些区间已经空闲，以及原地写入何时安全。CPU 解码层使用[内存规划器](include/lumen/memory_plan.hpp)，每条序列在各层和 token 之间复用一块 FP32 工作区。完整的 Trace 和静态图 HTML 也可切换到「内存规划」。[动手实验](examples/memory-plan.md)从微型图的 96 B 工作区开始，练习改变依赖、检查地址并分析 0.8B 模型中的内存碎片。
+打开报告，在第 0 层的第 4 步查看 DeltaNet 的两个橙色 Scratch 区间。前进一步，观察它们如何释放。切换起点对齐，比较同时存活峰值和工作区容量。点击「试试双空隙例图」，可以在同一字节刻度下看到 First Fit 用了 96 B，Best Fit 用了 64 B。真实模型上两种策略可能只改变地址。详见[动手实验](examples/memory-plan.md)。
+
+CPU 解码层使用[内存规划器](include/lumen/memory_plan.hpp)，每条序列在各层和 token 之间复用一块 FP32 工作区。`memory` 和 `trace` 支持 `--strategy first-fit|best-fit`、`--alignment N`（4 到 4096 字节的 2 的幂）和 `--flash-attn on|off`，默认使用 First Fit、4 B 对齐和标准注意力。`trace` 按命令行配置执行。完整 Trace 和静态图 HTML 也提供「内存规划」，页面中的切换只改变展示的预计算布局。
 
 ## 模型与计算图
 
