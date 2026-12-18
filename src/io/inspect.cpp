@@ -1,8 +1,8 @@
 #include <lumen/inspect.hpp>
 
 #include "models/qwen35/model.hpp"
-#include "weight_reader.hpp"
 #include <ggufpp/file.hpp>
+#include <lumen/weight_reader.hpp>
 
 #include <algorithm>
 #include <iomanip>

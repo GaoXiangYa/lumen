@@ -12,6 +12,7 @@ add_executable(lumen_tests
     qwen35_test.cpp
     weight_reader_test.cpp
     cpu_model_test.cpp
+    model_test.cpp
     cpu_sequence_test.cpp
     engine_test.cpp
     delta_net_test.cpp

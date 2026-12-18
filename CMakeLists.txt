@@ -66,6 +66,8 @@ add_library(lumen_core STATIC
     src/backends/cpu/output_projection.cpp
     src/io/inspect.cpp
     src/io/weight_reader.cpp
+    src/models/registry.cpp
+    src/models/qwen35/definition.cpp
     src/models/qwen35/config.cpp
     src/models/qwen35/cpu_model.cpp
     src/models/qwen35/delta_net.cpp
@@ -76,7 +78,7 @@ add_library(lumen_core STATIC
     src/runtime/default_backend.cpp)
 target_compile_features(lumen_core PUBLIC cxx_std_20)
 target_include_directories(lumen_core PUBLIC include PRIVATE src)
-target_link_libraries(lumen_core PUBLIC lumen::runtime PRIVATE ggufpp::ggufpp)
+target_link_libraries(lumen_core PUBLIC lumen::runtime ggufpp::ggufpp)
 
 if(LUMEN_CUDA)
     set_target_properties(lumen_core PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON

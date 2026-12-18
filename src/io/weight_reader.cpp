@@ -1,4 +1,4 @@
-#include "weight_reader.hpp"
+#include <lumen/weight_reader.hpp>
 
 #include <algorithm>
 #include <array>

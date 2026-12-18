@@ -1,7 +1,7 @@
 #pragma once
 
-#include "device.hpp"
 #include "shape.hpp"
+#include <lumen/device.hpp>
 
 #include <algorithm>
 #include <concepts>

@@ -1,6 +1,6 @@
-#include "io/weight_reader.hpp"
 #include "sample_file.hpp"
 #include <lumen/inspect.hpp>
+#include <lumen/weight_reader.hpp>
 
 #include <array>
 #include <bit>

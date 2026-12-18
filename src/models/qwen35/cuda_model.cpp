@@ -1,6 +1,7 @@
 #include "backends/cuda/attention.hpp"
 #include "cache.hpp"
 #include "decoder.hpp"
+#include "definition.hpp"
 #include <lumen/cuda_backend.hpp>
 
 #include <algorithm>
@@ -113,7 +114,7 @@ class PageTable {
     }
 };
 
-struct Model final : Backend {
+struct CudaModel final : Backend {
     Config config;
     DeviceCache cache;
     std::size_t chunk;
@@ -124,17 +125,16 @@ struct Model final : Backend {
     std::vector<Weights> layers;
     std::vector<qwen35::BlockGraph> blocks;
 
-    Model(WeightReader& reader, const Stream& stream, std::size_t chunk_size, CacheOptions limits,
-          AttentionMode mode)
-        : config{qwen35::read_config(reader.document())}, cache{config, limits},
-          chunk{std::min<std::size_t>(config.max_context, chunk_size)}, attention{mode},
-          eos{qwen35::validate_model(reader.document(), config)},
-          embedding{table(reader, config, "token_embd.weight", stream)},
-          output_norm{to_device(reader.load("output_norm.weight"), {config.hidden}, stream)} {
+    CudaModel(qwen35::Definition&& def, const Stream& stream, const ModelOptions& options)
+        : config{std::move(def.config)}, cache{config, options.cache},
+          chunk{std::min<std::size_t>(config.max_context, options.prefill_chunk)},
+          attention{options.attention}, eos{def.eos},
+          embedding{table(def.weights, config, "token_embd.weight", stream)},
+          output_norm{to_device(def.weights.load("output_norm.weight"), {config.hidden}, stream)},
+          blocks{std::move(def.blocks)} {
+        auto& reader = def.weights;
         if (reader.document().find_tensor("output.weight"))
             output.emplace(table(reader, config, "output.weight", stream));
-        for (const auto kind : config.layers)
-            blocks.push_back(qwen35::build_block(config, kind));
         layers.reserve(config.layers.size());
         for (std::size_t i = 0; i < config.layers.size(); ++i)
             layers.push_back(
@@ -153,7 +153,7 @@ struct Model final : Backend {
 // Work buffers are shared by successive layers within a single sequence.
 class Sequence final : public BackendSequence {
   public:
-    explicit Sequence(Model& model)
+    explicit Sequence(CudaModel& model)
         : model_{model}, c_{model.config}, chunk_{model.chunk}, norm_{{chunk_, c_.hidden}},
           embeddings_{{chunk_, c_.hidden}}, residual_{{chunk_, c_.hidden}},
           gate_{{chunk_, c_.intermediate}}, up_{{chunk_, c_.intermediate}},
@@ -220,7 +220,7 @@ class Sequence final : public BackendSequence {
     }
 
   private:
-    friend struct Model;
+    friend struct CudaModel;
 
     void prepare_decode() override { reserve_kv(position_ + 1); }
 
@@ -407,7 +407,7 @@ class Sequence final : public BackendSequence {
     }
 
     std::vector<cuda::Output> values_;
-    Model& model_;
+    CudaModel& model_;
     const Config& c_;
     std::size_t chunk_;
     Stream stream_;
@@ -422,7 +422,7 @@ class Sequence final : public BackendSequence {
     std::size_t position_{}, capacity_{}, last_row_{};
 };
 
-void Model::decode_batch(std::span<const DecodeInput> rows) {
+void CudaModel::decode_batch(std::span<const DecodeInput> rows) {
     if (rows.empty() || rows.size() > chunk)
         throw std::invalid_argument("CUDA batch size outside workspace capacity");
     std::vector<Sequence*> owners;
@@ -459,22 +459,30 @@ void Model::decode_batch(std::span<const DecodeInput> rows) {
     }
 }
 
-auto Model::create_sequence() -> std::unique_ptr<BackendSequence> {
+auto CudaModel::create_sequence() -> std::unique_ptr<BackendSequence> {
     return std::make_unique<Sequence>(*this);
 }
 } // namespace
 
 auto make_cuda_backend(const std::filesystem::path& path, std::size_t prefill_chunk,
                        CacheOptions cache, AttentionMode attention) -> std::unique_ptr<Backend> {
-    if (!prefill_chunk || prefill_chunk > 65535 * 16)
+    return qwen35::make_cuda(qwen35::Definition{WeightReader{path}},
+                             {.device = Device::cuda,
+                              .prefill_chunk = prefill_chunk,
+                              .cache = cache,
+                              .attention = attention});
+}
+
+auto qwen35::make_cuda(Definition&& model,
+                       const ModelOptions& options) -> std::unique_ptr<Backend> {
+    if (!options.prefill_chunk || options.prefill_chunk > 65535 * 16)
         throw std::invalid_argument("invalid CUDA prefill chunk size");
-    WeightReader reader{path};
     cuda::Stream stream;
-    return std::make_unique<Model>(reader, stream, prefill_chunk, cache, attention);
+    return std::make_unique<CudaModel>(std::move(model), stream, options);
 }
 
 auto cuda_layer_count(const Backend& backend) -> std::size_t {
-    return dynamic_cast<const Model&>(backend).layers.size();
+    return dynamic_cast<const CudaModel&>(backend).layers.size();
 }
 
 auto cuda_hidden_layers(const BackendSequence& sequence) -> std::vector<std::vector<float>> {

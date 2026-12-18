@@ -67,7 +67,7 @@ ctest --test-dir build-runtime --output-on-failure
 
 | 步骤 | 实现与验收 |
 | --- | --- |
-| M3.7.1 | [Shape](src/core/shape.hpp)、[DType](src/core/dtype.hpp) 和 [Device](src/core/device.hpp)。拥有存储的张量为连续 1～4 维，检查非法形状及大小溢出 |
+| M3.7.1 | [Shape](src/core/shape.hpp)、[DType](src/core/dtype.hpp) 和 [Device](include/lumen/device.hpp)。拥有存储的张量为连续 1～4 维，检查非法形状及大小溢出 |
 | M3.7.2 | [TensorView](src/core/tensor_view.hpp) 提供前缀切片、reshape 和只读转换。设备视图不开放主机访问 |
 | M3.7.3 | [CPU Buffer](src/core/buffer.hpp) 和 [Tensor](src/core/tensor.hpp) 使用独占所有权。通过[单元测试](tests/tensor_test.cpp)验证移动、显式复制与借用约束 |
 | M3.7.4 | 解码层投影保留矩阵行列，KV 按位置和头访问，DeltaNet 按头和矩阵行更新。保留单维 CPU 算子与现有后端接口 |

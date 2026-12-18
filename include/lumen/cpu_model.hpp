@@ -11,6 +11,10 @@
 
 namespace lumen {
 
+namespace qwen35 {
+struct Definition;
+}
+struct ModelOptions;
 class CpuSequence;
 
 // Optional cumulative wall times for disjoint parts of step(). No clocks on the default path.
@@ -53,6 +57,8 @@ class CpuModel final : public Backend {
 
   private:
     friend class CpuSequence;
+    friend struct qwen35::Definition;
+    CpuModel(qwen35::Definition&& definition, const ModelOptions& options);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };

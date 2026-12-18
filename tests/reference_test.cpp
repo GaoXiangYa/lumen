@@ -1,7 +1,7 @@
 // Reference revisions and reproduction commands are recorded in README.md.
-#include "io/weight_reader.hpp"
 #include "qwen35.hpp"
 #include "sha256.hpp"
+#include <lumen/weight_reader.hpp>
 #ifdef LUMEN_CHAT
 #include <lumen/chat_template.hpp>
 #endif

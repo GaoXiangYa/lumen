@@ -1,7 +1,7 @@
 #pragma once
 
-#include "io/weight_reader.hpp"
 #include "ops.hpp"
+#include <lumen/weight_reader.hpp>
 
 #include <memory>
 

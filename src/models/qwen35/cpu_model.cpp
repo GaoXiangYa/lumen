@@ -4,8 +4,9 @@
 #include "backends/cpu/profile.hpp"
 #include "cache.hpp"
 #include "decoder.hpp"
-#include "io/weight_reader.hpp"
+#include "definition.hpp"
 #include "model.hpp"
+#include <lumen/weight_reader.hpp>
 
 #include <algorithm>
 #ifdef _OPENMP
@@ -36,6 +37,7 @@ struct CpuModel::Impl {
     AttentionMode attention;
     WeightReader weights;
     qwen35::ModelConfig config;
+    std::vector<qwen35::BlockGraph> blocks;
     CpuCache cache;
     std::vector<qwen35::DecoderLayer> layers;
     cpu::Vector output_norm;
@@ -51,11 +53,10 @@ struct CpuModel::Impl {
         weights.read("token_embd.weight", std::uint64_t{id} * config.hidden, row);
     }
 
-    Impl(const std::filesystem::path& path, int workers, CacheOptions limits, AttentionMode mode)
-        : threads{workers}, attention{mode}, weights{path},
-          config{qwen35::read_config(weights.document())}, cache{config, limits} {
-        eos = qwen35::validate_model(weights.document(), config);
-    }
+    Impl(qwen35::Definition&& def, const ModelOptions& options)
+        : threads{options.threads}, attention{options.attention}, weights{std::move(def.weights)},
+          config{std::move(def.config)}, blocks{std::move(def.blocks)},
+          cache{config, options.cache}, eos{def.eos} {}
 };
 
 auto CpuModel::max_threads() noexcept -> int {
@@ -67,11 +68,14 @@ auto CpuModel::max_threads() noexcept -> int {
 }
 
 CpuModel::CpuModel(const std::filesystem::path& path, int threads, CacheOptions cache,
-                   AttentionMode attention) {
-    if (threads < 1 || threads > max_threads()) {
+                   AttentionMode attention)
+    : CpuModel{qwen35::Definition{WeightReader{path}},
+               ModelOptions{.threads = threads, .cache = cache, .attention = attention}} {}
+
+CpuModel::CpuModel(qwen35::Definition&& definition, const ModelOptions& options) {
+    if (options.threads < 1 || options.threads > max_threads())
         throw std::invalid_argument("CPU threads: expected 1.." + std::to_string(max_threads()));
-    }
-    impl_ = std::make_shared<Impl>(path, threads, cache, attention);
+    impl_ = std::make_shared<Impl>(std::move(definition), options);
 }
 CpuModel::~CpuModel() = default;
 CpuModel::CpuModel(CpuModel&&) noexcept = default;
@@ -139,8 +143,7 @@ auto CpuModel::start_sequence(std::optional<std::size_t> layer_limit) -> CpuSequ
     while (impl_->layers.size() < count) {
         const auto index = impl_->layers.size();
         const auto kind = impl_->config.layers[index];
-        impl_->layers.emplace_back(impl_->weights, index, kind,
-                                   qwen35::build_block(impl_->config, kind));
+        impl_->layers.emplace_back(impl_->weights, index, kind, std::move(impl_->blocks[index]));
     }
     if (count == depth && impl_->output_norm.empty()) {
         impl_->output_norm = impl_->weights.load("output_norm.weight");

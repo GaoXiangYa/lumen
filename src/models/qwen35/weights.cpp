@@ -1,6 +1,6 @@
 #include "io/metadata.hpp"
-#include "io/weight_reader.hpp"
 #include "model.hpp"
+#include <lumen/weight_reader.hpp>
 
 #include <algorithm>
 #include <initializer_list>
