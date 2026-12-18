@@ -29,7 +29,7 @@ struct Network {
         weights = file.load(tensor->name);
         const auto projected = graph.add(Op::linear, vocab, {0});
         const auto activated = graph.add(Op::relu, vocab, {projected});
-        (void)graph.add(Op::add, vocab, {activated, 0});
+        (void)graph.pairwise(Op::add, activated, 0);
     }
 };
 

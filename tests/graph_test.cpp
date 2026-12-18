@@ -21,6 +21,18 @@ TEST(ComputeGraph, EvaluatesSharedDependenciesOnceAndReusesThePlan) {
     EXPECT_EQ(calls, 6);
 }
 
+TEST(ComputeGraph, RejectsIncompatibleResidualsAndOverwritesWithLiveConsumers) {
+    lumen::ComputeGraph<Op> graph{4};
+    const auto wide = graph.add(Op::square, 8, {0});
+    EXPECT_THROW((void)graph.pairwise(Op::add, 0, wide), std::invalid_argument);
+    const auto first = graph.add(Op::square, 4, {0});
+    const auto out = graph.pairwise(Op::add, first, 0);
+    EXPECT_NO_THROW(graph.check_reuse(first, out));
+    EXPECT_THROW(graph.check_reuse(0, first), std::invalid_argument);
+    EXPECT_THROW(graph.check_reuse(out, first), std::invalid_argument);
+    EXPECT_EQ(graph.width(out), 4U);
+}
+
 TEST(ComputeGraph, RejectsInvalidShapesAndForwardOrSelfReferences) {
     EXPECT_THROW((void)lumen::ComputeGraph<Op>{0}, std::invalid_argument);
     lumen::ComputeGraph<Op> graph{4};

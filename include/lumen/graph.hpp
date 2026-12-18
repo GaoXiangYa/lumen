@@ -27,13 +27,31 @@ template <class Op> class ComputeGraph {
     }
 
     [[nodiscard]] auto add(Op op, std::size_t width, std::initializer_list<Id> inputs) -> Id {
-        if (!width || !inputs.size())
+        if (!width || inputs.size() == 0)
             throw std::invalid_argument("graph node requires positive width and inputs");
         for (auto id : inputs)
             if (id > nodes_.size())
                 throw std::invalid_argument("graph input refers to an unknown value");
         nodes_.push_back({std::move(op), width, inputs});
         return nodes_.size();
+    }
+
+    // Equal-width binary operations, such as a residual sum (no broadcasting).
+    [[nodiscard]] auto pairwise(Op op, Id a, Id b) -> Id {
+        if (width(a) != width(b))
+            throw std::invalid_argument("graph operand widths differ");
+        return add(std::move(op), width(a), {a, b});
+    }
+
+    // Check a proposed in-place write *after* all edges have been added.
+    // Reading the old value in the overwriting instruction itself is legal.
+    void check_reuse(Id value, Id overwrite) const {
+        if (value >= overwrite || overwrite > nodes_.size())
+            throw std::invalid_argument("invalid graph storage reuse");
+        for (const auto& node : nodes().subspan(overwrite))
+            for (auto input : node.inputs)
+                if (input == value)
+                    throw std::invalid_argument("graph reads an overwritten value");
     }
 
     [[nodiscard]] auto nodes() const noexcept -> std::span<const Node> { return nodes_; }

@@ -164,7 +164,9 @@ void DecoderLayer::forward(const ModelConfig& c, cpu::Input input, LayerState& s
         throw std::logic_error("unknown CPU graph operation");
     };
     std::vector<cpu::Input> values;
-    (void)graph_.run(input, values, evaluate);
+    const auto result = graph_.run(input, values, evaluate);
+    if (result.data() != state.hidden.data())
+        state.hidden.assign(result.begin(), result.end());
 }
 
 } // namespace lumen::qwen35

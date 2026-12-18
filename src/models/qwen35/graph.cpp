@@ -6,25 +6,36 @@ auto build_block(const ModelConfig& c, LayerKind kind) -> BlockGraph {
     BlockGraph graph{c.hidden};
     using enum Op;
     const auto norm = graph.add(attention_norm, c.hidden, {0});
+    const auto packed_width = kind == LayerKind::delta_net
+                                  ? c.conv_channels() + c.value_width()
+                                  : 2 * (c.query_heads + c.kv_heads) * c.head_dim;
+    const auto packed = graph.add(qkv, packed_width, {norm});
     const auto mix = [&] {
         if (kind == LayerKind::delta_net) {
-            const auto packed = graph.add(qkv, c.conv_channels() + c.value_width(), {norm});
             const auto ba = graph.add(beta_alpha, 2 * c.value_heads, {norm});
             return graph.add(delta_net, c.value_width(), {packed, ba});
         }
-        const auto packed = graph.add(qkv, 2 * (c.query_heads + c.kv_heads) * c.head_dim, {norm});
         return graph.add(full_attention, c.query_heads * c.head_dim, {packed});
     }();
 
     // Preserve both skip edges explicitly. Gate and up share the same normalized input.
     const auto projected = graph.add(attention_output, c.hidden, {mix});
-    const auto residual = graph.add(attention_residual, c.hidden, {projected, 0});
+    const auto residual = graph.pairwise(attention_residual, projected, 0);
     const auto post = graph.add(post_norm, c.hidden, {residual});
     const auto g = graph.add(gate, c.intermediate, {post});
     const auto u = graph.add(up, c.intermediate, {post});
-    const auto activated = graph.add(swiglu, c.intermediate, {g, u});
+    const auto activated = graph.pairwise(swiglu, g, u);
     const auto reduced = graph.add(down, c.hidden, {activated});
-    (void)graph.add(ffn_residual, c.hidden, {reduced, residual});
+    const auto output = graph.pairwise(ffn_residual, reduced, residual);
+
+    // Both executors reuse the norm buffer and update adds and SwiGLU in place.
+    // The CUDA convolution also overwrites the packed DeltaNet projection.
+    graph.check_reuse(norm, post);
+    graph.check_reuse(projected, residual);
+    graph.check_reuse(g, activated);
+    graph.check_reuse(reduced, output);
+    if (kind == LayerKind::delta_net)
+        graph.check_reuse(packed, mix);
     return graph;
 }
 
