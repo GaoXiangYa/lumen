@@ -31,6 +31,8 @@ constexpr std::string_view usage =
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
     "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
     "       lumen memory MODEL.gguf [--layer N] [--format text|json|html]\n"
+    "  Memory / trace: --strategy first-fit|best-fit --alignment BYTES (power of two, 4..4096)\n"
+    "                  --flash-attn on|off. Defaults: first-fit, 4 bytes, off.\n"
     "       lumen graph MODEL.gguf [--layer N] [--format text|dot|json|html]\n"
 #ifdef LUMEN_TOKENIZER
     "       lumen trace MODEL.gguf --text TEXT [--literal] [--layers N] [--flash-attn on|off]\n"
@@ -121,6 +123,7 @@ struct ViewArgs {
     lumen::cli::ReportOptions report;
     std::optional<std::size_t> layers, page_tokens;
     lumen::cli::DeviceArgs device;
+    lumen::MemoryOptions memory;
     bool ops = false;
 };
 
@@ -129,7 +132,7 @@ auto view_options(Args args, std::string_view command) -> ViewArgs {
     ViewArgs view;
     auto& report = view.report;
     report.memory = memory;
-    bool format = false;
+    bool format = false, strategy = false, alignment = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view flag = args[i];
         if (trace && flag == "--trace-ops" && !view.ops) {
@@ -161,11 +164,27 @@ auto view_options(Args args, std::string_view command) -> ViewArgs {
                                          : "graph --format expects text, json, html or dot");
         } else if (flag == "--layer" && !report.layer) {
             report.layer = parse_number<std::uint32_t>(value, "--layer expects a zero-based index");
+        } else if ((trace || memory) && flag == "--strategy" && !strategy) {
+            strategy = true;
+            if (value == "best-fit")
+                view.memory.strategy = lumen::FitStrategy::best_fit;
+            else if (value != "first-fit")
+                throw UsageError("--strategy expects first-fit or best-fit");
+        } else if ((trace || memory) && flag == "--alignment" && !alignment) {
+            alignment = true;
+            view.memory.alignment =
+                positive_number(value, "--alignment expects a positive integer");
+            try {
+                view.memory.validate();
+            } catch (const std::invalid_argument& e) {
+                throw UsageError(e.what());
+            }
         } else if (trace && flag == "--page-tokens" && !view.page_tokens) {
             view.page_tokens = positive_number(value, "--page-tokens requires a positive integer");
         } else if (trace && flag == "--layers" && !view.layers) {
             view.layers = positive_number(value, "--layers requires a positive integer");
-        } else if (!trace || flag != "--flash-attn" || !view.device.parse(flag, value)) {
+        } else if ((!trace && !memory) || flag != "--flash-attn" ||
+                   !view.device.parse(flag, value)) {
             throw UsageError("invalid or duplicate option: " + std::string{flag});
         }
     }
@@ -179,7 +198,8 @@ auto view_options(Args args, std::string_view command) -> ViewArgs {
 
 void graph(const char* path, Args args, const lumen::cli::Diagnostics& log,
            std::string_view command) {
-    const auto options = view_options(args, command).report;
+    const auto view = view_options(args, command);
+    const auto& options = view.report;
     const auto model = lumen::builtin_models().load(path);
     log.debug("decoder blocks=", model->layer_count(), " format=", options.format);
     if (options.layer && *options.layer >= model->layer_count())
@@ -190,7 +210,8 @@ void graph(const char* path, Args args, const lumen::cli::Diagnostics& log,
         return;
     }
     lumen::cli::Report report{std::cout, log, options, false};
-    model->visit_graph([&](const auto& node) { report.graph_node(node); });
+    model->visit_cpu_graph([&](const auto& node) { report.graph_node(node); },
+                           {.attention = view.device.attention(), .memory = view.memory});
     report.finish(true);
 }
 
@@ -213,7 +234,10 @@ void trace(const char* path, Args args, const lumen::cli::Diagnostics& log) {
     lumen::CacheOptions cache;
     if (view.page_tokens)
         cache.page_tokens = *view.page_tokens;
-    lumen::CpuModel model{path, 1, cache, view.device.attention()};
+    // The whole trace length is known, so one layout describes every position.
+    lumen::CpuModel model{path,        1,
+                          cache,       view.device.attention(),
+                          view.memory, std::max<std::size_t>(128, ids.size())};
     if (ids.size() > model.max_context())
         throw std::length_error("trace input exceeds context limit " +
                                 std::to_string(model.max_context()));
@@ -228,7 +252,10 @@ void trace(const char* path, Args args, const lumen::cli::Diagnostics& log) {
                          " layers");
     auto sequence = model.start_sequence(layer ? *layer + 1 : view.layers.value_or(4));
     log.info("CPU trace tokens=", ids.size(), " executed_layers=", sequence.layer_count(),
-             " workspace_bytes=", sequence.workspace_bytes(), " format=", view.report.format);
+             " workspace_bytes=", sequence.workspace_bytes(), " format=", view.report.format,
+             " strategy=",
+             view.memory.strategy == lumen::FitStrategy::best_fit ? "best-fit" : "first-fit",
+             " alignment=", view.memory.alignment);
     if (view.ops) {
         lumen::cli::Report report{std::cout, log, view.report, true};
         const lumen::TraceObserver observe = [&](const auto& event) { report.observe(event); };

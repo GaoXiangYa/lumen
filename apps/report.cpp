@@ -44,22 +44,65 @@ void node_fields(std::ostream& out, const GraphNodeView& node) {
     out << ']';
 }
 
-// Only logical arena values enter this comparison. The output alias chain
-// already targets the caller's retained hidden vector.
-void memory_fields(std::ostream& out, const GraphNodeView& node, bool text) {
+auto strategy_name(FitStrategy strategy) -> std::string_view {
+    return strategy == FitStrategy::first_fit ? "first-fit" : "best-fit";
+}
+
+// The browser renders placements computed by the same C++ code as inference.
+// Only offsets and totals vary across the alternative plans.
+void placements(std::ostream& out, const MemoryPlan& plan, bool html_view) {
+    out << R"(,"layouts":[)";
+    bool comma = false;
+    const auto selected = plan.options().alignment;
+    const auto pair = [&](std::size_t alignment) {
+        for (auto strategy : {FitStrategy::first_fit, FitStrategy::best_fit}) {
+            const auto layout = plan.replan({strategy, alignment});
+            if (comma)
+                out << ',';
+            comma = true;
+            out << R"({"strategy":")" << strategy_name(strategy) << R"(","alignment":)" << alignment
+                << R"(,"arena_bytes":)" << layout.arena_size() * sizeof(float) << R"(,"offsets":[)";
+            for (std::size_t i = 0; i < layout.count(); ++i) {
+                const auto& v = layout.value(i);
+                if (i)
+                    out << ',';
+                out << '[' << v.offset * sizeof(float);
+                for (const auto& r : v.scratch)
+                    out << ',' << r.offset * sizeof(float);
+                out << ']';
+            }
+            out << "]}";
+        }
+    };
+    pair(selected);
+    if (html_view)
+        for (auto a : {4U, 16U, 64U})
+            if (a != selected)
+                pair(a);
+    out << ']';
+}
+
+void memory_fields(std::ostream& out, const GraphNodeView& node, std::string_view format) {
     if (!node.memory)
         throw std::logic_error("this model does not provide a CPU memory plan");
     const auto& plan = *node.memory;
     const auto& v = plan.value(node.id);
+    const auto options = plan.options();
     using enum MemoryPlan::Storage;
     const char* storage = v.storage == input ? "input" : v.storage == output ? "output" : "arena";
     constexpr auto unit = sizeof(float);
-    if (text) {
-        if (!node.id)
+    if (format == "text") {
+        if (!node.id) {
             out << "block " << node.layer
                 << " | FP32 separate_bytes=" << plan.separate_size() * unit
                 << " peak_live_bytes=" << plan.peak_live() * unit
-                << " arena_bytes=" << plan.arena_size() * unit << '\n';
+                << " arena_bytes=" << plan.arena_size() * unit
+                << " strategy=" << strategy_name(options.strategy)
+                << " alignment=" << options.alignment << '\n';
+            for (auto strategy : {FitStrategy::first_fit, FitStrategy::best_fit})
+                out << "  " << strategy_name(strategy) << " arena_bytes="
+                    << plan.replan({strategy, options.alignment}).arena_size() * unit << '\n';
+        }
         out << "  %" << node.id << " " << node.op << " last_use=" << v.last_use
             << " bytes=" << v.width * unit << " " << storage;
         if (v.storage == arena)
@@ -67,6 +110,9 @@ void memory_fields(std::ostream& out, const GraphNodeView& node, bool text) {
         if (v.inplace_from)
             out << " inplace=%" << v.inplace_from;
         out << '\n';
+        for (const auto& r : v.scratch)
+            out << "    scratch " << r.name << " bytes=" << r.width * unit
+                << " offset=" << r.offset * unit << '\n';
         return;
     }
     out << R"(,"memory":{"storage":")" << storage << R"(","last_use":)" << v.last_use
@@ -75,10 +121,57 @@ void memory_fields(std::ostream& out, const GraphNodeView& node, bool text) {
         out << R"(,"offset":)" << v.offset * unit;
     if (v.inplace_from)
         out << R"(,"inplace_from":)" << v.inplace_from;
-    if (!node.id)
+    if (!node.id) {
         out << R"(,"separate_bytes":)" << plan.separate_size() * unit << R"(,"peak_live_bytes":)"
-            << plan.peak_live() * unit << R"(,"arena_bytes":)" << plan.arena_size() * unit;
+            << plan.peak_live() * unit << R"(,"arena_bytes":)" << plan.arena_size() * unit
+            << R"(,"alignment":)" << options.alignment << R"(,"strategy":")"
+            << strategy_name(options.strategy) << '"';
+        placements(out, plan, format == "html");
+    }
+    if (!v.scratch.empty()) {
+        out << R"(,"scratch":[)";
+        bool comma = false;
+        for (const auto& r : v.scratch) {
+            if (comma)
+                out << ',';
+            comma = true;
+            out << R"({"name":)";
+            quote(out, r.name);
+            out << R"(,"bytes":)" << r.width * unit << R"(,"offset":)" << r.offset * unit << '}';
+        }
+        out << ']';
+    }
     out << '}';
+}
+
+// A deliberately fragmented graph for classes where both strategies happen
+// to produce the same real layout. Keep this separate from the model events.
+void lesson(std::ostream& out) {
+    ComputeGraph<std::string_view> graph{1};
+    auto a = graph.add("A", 8, {0});
+    auto b = graph.add("B", 2, {a});
+    auto c = graph.add("C", 4, {a});
+    auto d = graph.add("D", 2, {a, b, c});
+    auto e = graph.add("E", 4, {b, d});
+    (void)graph.add("output", 1, {e});
+    const MemoryPlan::Request requests[] = {{e, "wide", 8}};
+    const MemoryPlan plan{graph, [](auto) { return false; }, {}, requests};
+    out << R"(,"lesson":[)";
+    for (std::size_t i = 0; i < plan.count(); ++i) {
+        if (i)
+            out << ',';
+        GraphNodeView view{0, i, "input", graph.width(i), {}, &plan};
+        if (i) {
+            const auto& n = graph.nodes()[i - 1];
+            view.inputs = n.inputs;
+            view.op = n.op;
+        }
+        out << '{';
+        node_fields(out, view);
+        memory_fields(out, view, "html");
+        out << '}';
+    }
+    out << ']';
 }
 
 // Previews are bounded per head and position. The browser reconstructs history
@@ -221,7 +314,7 @@ void Report::graph_node(const GraphNodeView& node) {
     if (options_.layer && node.layer != *options_.layer)
         return;
     if (options_.memory && options_.format == "text") {
-        memory_fields(out_, node, true);
+        memory_fields(out_, node, options_.format);
         return;
     }
     if (options_.format == "dot") {
@@ -260,7 +353,7 @@ void Report::graph_node(const GraphNodeView& node) {
         out_ << '{';
         node_fields(out_, node);
         if (options_.memory || (options_.format == "html" && node.memory))
-            memory_fields(out_, node, false);
+            memory_fields(out_, node, options_.format);
         out_ << '}';
     }
 }
@@ -299,7 +392,7 @@ void Report::observe(const OperatorTrace& event) {
         stats_fields(out_, s);
         // One plan per layer, shared by all positions in the offline viewer.
         if (!event.position && options_.format == "html" && node.memory)
-            memory_fields(out_, node, false);
+            memory_fields(out_, node, options_.format);
         if (first_bad != values.end())
             out_ << R"(,"first_nonfinite":)" << first_bad - values.begin();
         if (options_.values) {
@@ -330,7 +423,10 @@ void Report::finish(bool complete) {
         out_ << "}\n";
         return;
     }
-    out_ << R"(],"complete":)" << (complete ? "true" : "false") << '}';
+    out_ << R"(],"complete":)" << (complete ? "true" : "false");
+    if (options_.format == "html" && complete)
+        lesson(out_);
+    out_ << '}';
     if (options_.format == "html")
         out_ << html.substr(split + marker.size());
     out_ << '\n';

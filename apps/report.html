@@ -73,20 +73,25 @@ footer{margin-top:14px;color:var(--muted);font-size:13px}
 <div id="problem" hidden></div>
 <section id="memory" hidden>
 <section class="panel pad">
+<div class="flex memOptions">
+<div class="flex"><h2 id="memSource"></h2><button id="memExample" class="link">试试双空隙例图</button></div>
+<div class="flex"><label>起点对齐 <select id="memAlign"></select></label>
+<label>查看布局 <select id="memFit"><option value="first-fit">First Fit</option><option value="best-fit">Best Fit</option></select></label></div>
+</div>
 <div class="memFacts" id="memFacts"></div>
 <div class="flex memToolbar">
 <div class="flex"><button id="memPrev" class="link" aria-label="上一个节点">←</button><button id="memNext" class="link" aria-label="下一个节点">→</button><h2 id="memStep"></h2></div>
 <button id="memJump" class="link">在计算图中查看 →</button>
 </div>
-<div id="memArena" aria-label="执行中的工作区"></div>
-<div class="memBounds"><span>0 B</span><span id="memEnd"></span></div>
+<div id="memCompare"></div>
+<div class="memKey flex"><span>保留值</span><span>当前写入</span><span>Scratch</span><span>空闲</span><small>两行共用字节刻度 · 点击布局查看对应区间</small></div>
 <div id="memDetail" aria-live="polite"></div>
 </section>
 <section class="panel" id="lifetimes">
 <div class="head flex"><h2>值的生命周期</h2><small>横条表示产生到最后读取 · 橙边表示原地写入 · 点击行或列切换步骤</small></div>
 <div class="memScroll"><div id="memTable"></div></div>
 </section>
-<p class="muted">只统计本层单个 token 的 FP32 图临时值。各层按顺序使用同一块工作区，每条序列按所执行层的最大需求分配。权重、输入输出、历史状态和算子内部临时数组另计。</p>
+<p class="muted">工作区包含单行 FP32 图临时值和算子 Scratch。每条序列按各层最大需求分配，权重、外部输入输出、历史状态和基址对齐预留另计。切换策略或对齐只查看预先算好的布局，不会重新运行模型。</p>
 </section>
 <section id="history" hidden>
 <div class="panel pad" id="timeline">
@@ -148,7 +153,7 @@ function showPanel(name) {
     $("history").hidden=name!=="state";
     $("foot").textContent=name==="graph"?graphFoot:"";
     historyPanel(name==="state");
-    if (name==="memory") memoryPanel();
+    memoryPanel(name==="memory");
 }
 $("graphView").onclick=()=>showPanel("graph");
 const explanations = {
