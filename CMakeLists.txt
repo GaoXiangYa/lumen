@@ -142,9 +142,11 @@ add_executable(lumen-schedule examples/schedule.cpp)
 target_link_libraries(lumen-schedule PRIVATE lumen_core)
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    apps/report.html apps/history.css apps/history.js)
+    apps/report.html apps/history.css apps/history.js apps/memory.css apps/memory.js)
 file(READ apps/history.js history_js)
 file(READ apps/history.css history_css)
+file(READ apps/memory.js memory_js)
+file(READ apps/memory.css memory_css)
 file(READ apps/report.html report_template)
 string(CONFIGURE "${report_template}" report_html @ONLY)
 configure_file(apps/report_html.hpp.in report_html.hpp @ONLY)

@@ -9,10 +9,9 @@ function setupHistory() {
         map.get(event.layer)[event.position] = event;
     }
     if (!streams.kv.size && !streams.delta.size) return;
-    $("views").hidden = false;
+    $("views").hidden = $("stateView").hidden = false;
     const last = groups.size-1;
     const position = () => +$("pos").value;
-    const graphFoot = $("foot").textContent;
     const series = kind => streams[kind].get(+$(kind+"Layer").value);
     const head = kind => +$(kind+"Head").value;
     let timer, difference=false, selected=0;
@@ -191,7 +190,7 @@ function setupHistory() {
             $("layer").value=rows[t].layer;
             showLayer();
             jump(rows[t].id);
-            switchView(false);
+            showPanel("graph");
         };
         body.append(jumpButton);
     }
@@ -236,13 +235,8 @@ function setupHistory() {
         selected=0;
         calibrate(kind);
     }
-    function switchView(show) {
+    historyPanel = show => {
         pause();
-        $("layout").hidden=$("layerLabel").hidden=show;
-        $("history").hidden=!show;
-        $("stateView").setAttribute("aria-pressed",show);
-        $("graphView").setAttribute("aria-pressed",!show);
-        $("foot").textContent=show?"":graphFoot;
         if (show) {
             for (const kind of ["kv","delta"]) {
                 if (streams[kind].has(+$("layer").value) && $(kind+"Layer").value!==$("layer").value) {
@@ -252,7 +246,7 @@ function setupHistory() {
             }
             refresh();
         }
-    }
+    };
     for (const kind of ["kv","delta"]) {
         const select=$(kind+"Layer");
         if (!streams[kind].size) {
@@ -276,8 +270,7 @@ function setupHistory() {
         $("play").textContent="Ⅱ 暂停";
         timer=setInterval(()=>seek(position()+1,true),1300);
     };
-    $("stateView").onclick=()=>switchView(true);
-    $("graphView").onclick=()=>switchView(false);
-    if (location.hash==="#state") switchView(true);
+    $("stateView").onclick=()=>showPanel("state");
+    if (location.hash==="#state") showPanel("state");
 }
 setupHistory();

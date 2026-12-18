@@ -58,18 +58,36 @@ footer{margin-top:14px;color:var(--muted);font-size:13px}
 [hidden]{display:none!important}
 @media(max-width:880px){#layout{grid-template-columns:1fr}.pad,.head{padding:14px}.bar{grid-template-columns:1fr 20% 65px}}
 @history_css@
+@memory_css@
 </style>
 </head>
 <body>
 <header><div class="flex"><span class="logo">L</span><span class="brand">LUMEN</span><span id="mode"></span></div></header>
 <main>
 <div id="controls" class="flex"><div class="flex"><h1>解码层实验室</h1>
-<nav id="views" hidden><button id="graphView" aria-pressed="true">算子计算图</button><button id="stateView" aria-pressed="false">历史状态</button></nav>
+<nav id="views" hidden><button id="graphView" aria-pressed="true">算子计算图</button><button id="memoryView" hidden aria-pressed="false">内存规划</button><button id="stateView" hidden aria-pressed="false">历史状态</button></nav>
 </div><div class="flex">
 <label id="posLabel">输入位置 <select id="pos"></select></label>
 <label id="layerLabel">解码层 <select id="layer"></select></label>
 </div></div>
 <div id="problem" hidden></div>
+<section id="memory" hidden>
+<section class="panel pad">
+<div class="memFacts" id="memFacts"></div>
+<div class="flex memToolbar">
+<div class="flex"><button id="memPrev" class="link" aria-label="上一个节点">←</button><button id="memNext" class="link" aria-label="下一个节点">→</button><h2 id="memStep"></h2></div>
+<button id="memJump" class="link">在计算图中查看 →</button>
+</div>
+<div id="memArena" aria-label="执行中的工作区"></div>
+<div class="memBounds"><span>0 B</span><span id="memEnd"></span></div>
+<div id="memDetail" aria-live="polite"></div>
+</section>
+<section class="panel" id="lifetimes">
+<div class="head flex"><h2>值的生命周期</h2><small>横条表示产生到最后读取 · 橙边表示原地写入 · 点击行或列切换步骤</small></div>
+<div class="memScroll"><div id="memTable"></div></div>
+</section>
+<p class="muted">只统计本层单个 token 的 FP32 图临时值。各层按顺序使用同一块工作区，每条序列按所执行层的最大需求分配。权重、输入输出、历史状态和算子内部临时数组另计。</p>
+</section>
 <section id="history" hidden>
 <div class="panel pad" id="timeline">
 <div class="flex">
@@ -119,6 +137,20 @@ $("posLabel").hidden = $("times").hidden = !live;
 $("foot").textContent = live
     ? "每层 %0 是输入。统计只计算有限值，耗时按单次执行计，不含统计和报告写入。请用 lumen-bench 比较性能。"
     : "图中 [N] 表示每个位置的输出宽度。用 lumen trace 加上 --format html 查看真实输入的数值和耗时。";
+const graphFoot = $("foot").textContent;
+let historyPanel=()=>{}, memoryPanel=()=>{};
+function showPanel(name) {
+    for (const v of ["graph","memory","state"])
+        $(v+"View").setAttribute("aria-pressed",v===name);
+    $("layout").hidden=name!=="graph";
+    $("layerLabel").hidden=name==="state";
+    $("memory").hidden=name!=="memory";
+    $("history").hidden=name!=="state";
+    $("foot").textContent=name==="graph"?graphFoot:"";
+    historyPanel(name==="state");
+    if (name==="memory") memoryPanel();
+}
+$("graphView").onclick=()=>showPanel("graph");
 const explanations = {
     input:"本层的输入向量。第 0 层来自词嵌入，其余层来自上一层的输出。",
     DeltaNet:"结合卷积历史更新递推矩阵，保留过去 token 的信息。观察下一位置的结果如何变化。",
@@ -214,6 +246,7 @@ function render() {
     links($("children"),current.filter(v=>v.inputs.includes(chosen)).map(v=>v.id));
     $("meta").textContent="shape ["+n.shape+"]"+(live?"   ·   f32   ·   stride [1]":"");
     draw(n);
+    if (!$("memory").hidden) memoryPanel();
     if (!live) return;
     $("stats").replaceChildren();
     for (const [key,label] of [["min","最小值"],["max","最大值"],["mean","均值"],["stddev","标准差"],["l2","L2 范数"],["duration_us","耗时 / µs"]]) {
@@ -269,6 +302,7 @@ else $("layout").hidden=true;
 </script>
 <script>
 @history_js@
+@memory_js@
 </script>
 </body>
 </html>

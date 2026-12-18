@@ -1,0 +1,32 @@
+#views{flex-wrap:wrap}
+#memory{display:grid;gap:15px}
+.memFacts{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;padding:1px 0 15px;border-bottom:1px solid var(--line)}
+.memFacts b{display:block;font:600 21px var(--mono);margin:4px 0}
+.memFacts .accent{color:var(--teal)}
+.memToolbar,.memBounds{justify-content:space-between}
+.memToolbar{margin:12px 0 9px}
+.memToolbar h2{font:600 16px var(--mono);overflow-wrap:anywhere}
+#memory button:disabled{opacity:.4;cursor:default}
+#memArena{height:43px;position:relative;background:repeating-linear-gradient(135deg,#f0f4f4,#f0f4f4 5px,#e2eaea 5px,#e2eaea 7px);border-radius:6px;overflow:hidden}
+#memArena button{height:100%;position:absolute;top:0;padding:0;background:#467590;color:white;border:0;border-right:1px solid white;font:600 13px var(--mono);overflow:hidden;white-space:nowrap}
+#memArena button.writing{background:#07766b}
+#memArena button:focus-visible,#memArena button:hover{box-shadow:inset 0 0 0 3px #f3af60}
+.memBounds{display:flex;color:var(--muted);font:12px var(--mono);margin:5px 0 11px}
+#memDetail{background:#eef6f5;border-radius:7px;padding:10px 14px;line-height:1.8}
+#memDetail b{color:#086258}
+.memScroll{overflow-x:auto}
+#memTable{min-width:815px;padding:10px 15px 15px}
+.memRow{display:grid;grid-template-columns:245px minmax(290px,1fr) 94px 158px;align-items:center;gap:12px;padding:0 8px;width:100%;min-height:32px;text-align:left;font:13px var(--mono);color:var(--ink);background:white;border:none;border-radius:5px}
+.memRow:hover,.memRow.now{background:#edf6f5}
+.memRow.now{color:#075d53;font-weight:700}
+.memRow .track{display:grid;grid-template-columns:repeat(var(--steps),1fr);align-items:center;height:100%;background:linear-gradient(to right,transparent var(--left),#cce8e4 var(--left) var(--right),transparent var(--right)),repeating-linear-gradient(to right,#e3ebeb 0 1px,transparent 1px calc(100% / var(--steps)))}
+.memRow i{border-radius:4px;background:#b8cdd8;height:15px;margin:0 2px}
+.memRow i.external{background:#dddfe6}
+.memRow i.active{background:#467590}
+.memRow i.now{background:#08796e}
+.memRow i.alias{border-left:4px solid #da843b}
+.memRow .count{text-align:right}
+.memRow .track button{border:none;color:var(--muted);padding:5px 0;background:transparent;font:12px var(--mono)}
+.memRow .track button:hover,.memRow .track button[aria-current=true]{color:#00584f;background:#cce8e4;font-weight:bold}
+#memory p{font-size:13px}
+@media(max-width:750px){.memFacts{grid-template-columns:repeat(2,1fr)}.memToolbar .flex{gap:3px}.memToolbar h2{font-size:13px}.memFacts b{font-size:17px}}

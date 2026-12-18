@@ -30,6 +30,7 @@ constexpr std::string_view usage =
     "Usage: lumen inspect MODEL.gguf [--context N] [--tensors]\n"
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
     "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
+    "       lumen memory MODEL.gguf [--layer N] [--format text|json|html]\n"
     "       lumen graph MODEL.gguf [--layer N] [--format text|dot|json|html]\n"
 #ifdef LUMEN_TOKENIZER
     "       lumen trace MODEL.gguf --text TEXT [--literal] [--layers N] [--flash-attn on|off]\n"
@@ -123,9 +124,11 @@ struct ViewArgs {
     bool ops = false;
 };
 
-auto view_options(Args args, bool trace) -> ViewArgs {
+auto view_options(Args args, std::string_view command) -> ViewArgs {
+    const bool trace = command == "trace", memory = command == "memory";
     ViewArgs view;
     auto& report = view.report;
+    report.memory = memory;
     bool format = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view flag = args[i];
@@ -143,17 +146,19 @@ auto view_options(Args args, bool trace) -> ViewArgs {
         }
         if (++i == args.size())
             throw UsageError(
-                std::string{trace ? "missing value for trace option: "
-                                  : "graph expects only a GGUF path and valid options: "} +
+                std::string{memory  ? "missing value for memory option: "
+                            : trace ? "missing value for trace option: "
+                                    : "graph expects only a GGUF path and valid options: "} +
                 std::string{flag});
         const std::string_view value = args[i];
         if (flag == "--format" && !format) {
             format = true;
             report.format = value;
             if (value != "text" && value != "json" && value != "html" &&
-                value != (trace ? "chrome" : "dot"))
-                throw UsageError(trace ? "trace --format expects text, json, html or chrome"
-                                       : "graph --format expects text, json, html or dot");
+                (memory || value != (trace ? "chrome" : "dot")))
+                throw UsageError(memory  ? "memory --format expects text, json or html"
+                                 : trace ? "trace --format expects text, json, html or chrome"
+                                         : "graph --format expects text, json, html or dot");
         } else if (flag == "--layer" && !report.layer) {
             report.layer = parse_number<std::uint32_t>(value, "--layer expects a zero-based index");
         } else if (trace && flag == "--page-tokens" && !view.page_tokens) {
@@ -172,14 +177,15 @@ auto view_options(Args args, bool trace) -> ViewArgs {
     return view;
 }
 
-void graph(const char* path, Args args, const lumen::cli::Diagnostics& log) {
-    const auto options = view_options(args, false).report;
+void graph(const char* path, Args args, const lumen::cli::Diagnostics& log,
+           std::string_view command) {
+    const auto options = view_options(args, command).report;
     const auto model = lumen::builtin_models().load(path);
     log.debug("decoder blocks=", model->layer_count(), " format=", options.format);
     if (options.layer && *options.layer >= model->layer_count())
         throw UsageError("--layer outside model with " + std::to_string(model->layer_count()) +
                          " layers");
-    if (options.format == "text" && !options.layer) {
+    if (!options.memory && options.format == "text" && !options.layer) {
         model->print_graph(std::cout);
         return;
     }
@@ -192,7 +198,7 @@ void trace(const char* path, Args args, const lumen::cli::Diagnostics& log) {
     if (args.size() < 2)
         throw UsageError("trace needs --ids or --text followed by input");
     const auto input_count = args.size() > 2 && std::string_view{args[2]} == "--literal" ? 3U : 2U;
-    const auto view = view_options(args.subspan(input_count), true);
+    const auto view = view_options(args.subspan(input_count), "trace");
     const auto input = args.first(input_count);
     std::vector<lumen::TokenId> ids;
 #ifdef LUMEN_TOKENIZER
@@ -222,7 +228,7 @@ void trace(const char* path, Args args, const lumen::cli::Diagnostics& log) {
                          " layers");
     auto sequence = model.start_sequence(layer ? *layer + 1 : view.layers.value_or(4));
     log.info("CPU trace tokens=", ids.size(), " executed_layers=", sequence.layer_count(),
-             " format=", view.report.format);
+             " workspace_bytes=", sequence.workspace_bytes(), " format=", view.report.format);
     if (view.ops) {
         lumen::cli::Report report{std::cout, log, view.report, true};
         const lumen::TraceObserver observe = [&](const auto& event) { report.observe(event); };
@@ -421,8 +427,8 @@ void run(std::string_view command, const char* path, Args args,
     std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
     if (command == "inspect") {
         lumen::inspect(path, inspect_options(args), std::cout);
-    } else if (command == "graph") {
-        graph(path, args, log);
+    } else if (command == "graph" || command == "memory") {
+        graph(path, args, log, command);
 #ifdef LUMEN_TOKENIZER
     } else if (command == "tokenize") {
         print_row<lumen::TokenId>(tokenize(path, args));

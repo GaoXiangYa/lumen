@@ -1,5 +1,6 @@
 #include "report.hpp"
 #include "report_html.hpp"
+#include <lumen/memory_plan.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +42,43 @@ void node_fields(std::ostream& out, const GraphNodeView& node) {
         comma = true;
     }
     out << ']';
+}
+
+// Only logical arena values enter this comparison. The output alias chain
+// already targets the caller's retained hidden vector.
+void memory_fields(std::ostream& out, const GraphNodeView& node, bool text) {
+    if (!node.memory)
+        throw std::logic_error("this model does not provide a CPU memory plan");
+    const auto& plan = *node.memory;
+    const auto& v = plan.value(node.id);
+    using enum MemoryPlan::Storage;
+    const char* storage = v.storage == input ? "input" : v.storage == output ? "output" : "arena";
+    constexpr auto unit = sizeof(float);
+    if (text) {
+        if (!node.id)
+            out << "block " << node.layer
+                << " | FP32 separate_bytes=" << plan.separate_size() * unit
+                << " peak_live_bytes=" << plan.peak_live() * unit
+                << " arena_bytes=" << plan.arena_size() * unit << '\n';
+        out << "  %" << node.id << " " << node.op << " last_use=" << v.last_use
+            << " bytes=" << v.width * unit << " " << storage;
+        if (v.storage == arena)
+            out << " offset=" << v.offset * unit;
+        if (v.inplace_from)
+            out << " inplace=%" << v.inplace_from;
+        out << '\n';
+        return;
+    }
+    out << R"(,"memory":{"storage":")" << storage << R"(","last_use":)" << v.last_use
+        << R"(,"bytes":)" << v.width * unit;
+    if (v.storage == arena)
+        out << R"(,"offset":)" << v.offset * unit;
+    if (v.inplace_from)
+        out << R"(,"inplace_from":)" << v.inplace_from;
+    if (!node.id)
+        out << R"(,"separate_bytes":)" << plan.separate_size() * unit << R"(,"peak_live_bytes":)"
+            << plan.peak_live() * unit << R"(,"arena_bytes":)" << plan.arena_size() * unit;
+    out << '}';
 }
 
 // Previews are bounded per head and position. The browser reconstructs history
@@ -166,7 +204,11 @@ Report::Report(std::ostream& out, const Diagnostics& log, ReportOptions options,
     if (format == "chrome")
         out_ << R"({"traceEvents":[)";
     else
-        out_ << R"({"kind":")" << (trace ? "trace" : "graph") << R"(","events":[)";
+        out_ << R"({"kind":")"
+             << (trace            ? "trace"
+                 : options.memory ? "memory"
+                                  : "graph")
+             << R"(","events":[)";
 }
 
 void Report::separate() {
@@ -178,6 +220,10 @@ void Report::separate() {
 void Report::graph_node(const GraphNodeView& node) {
     if (options_.layer && node.layer != *options_.layer)
         return;
+    if (options_.memory && options_.format == "text") {
+        memory_fields(out_, node, true);
+        return;
+    }
     if (options_.format == "dot") {
         const auto id = [&](std::size_t i) { out_ << 'L' << node.layer << '_' << i; };
         if (!node.id) {
@@ -213,6 +259,8 @@ void Report::graph_node(const GraphNodeView& node) {
         separate();
         out_ << '{';
         node_fields(out_, node);
+        if (options_.memory || (options_.format == "html" && node.memory))
+            memory_fields(out_, node, false);
         out_ << '}';
     }
 }
@@ -249,6 +297,9 @@ void Report::observe(const OperatorTrace& event) {
              << R"(,"start_us":)" << start << R"(,"duration_us":)" << us << ',';
         node_fields(out_, node);
         stats_fields(out_, s);
+        // One plan per layer, shared by all positions in the offline viewer.
+        if (!event.position && options_.format == "html" && node.memory)
+            memory_fields(out_, node, false);
         if (first_bad != values.end())
             out_ << R"(,"first_nonfinite":)" << first_bad - values.begin();
         if (options_.values) {

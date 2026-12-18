@@ -9,6 +9,7 @@ struct ReportOptions {
     std::optional<std::size_t> layer;
     bool check_finite = false;
     bool values = false;
+    bool memory = false;
 };
 
 // One stream per invocation. Structured reports are closed even on a failed step.

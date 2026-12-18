@@ -28,3 +28,5 @@ Qwen3.5 每个 CPU 解码层在载入后持有不可变布局。每条序列按�
 `MemoryPlan.*` 在仅运行时构建中覆盖最后读取、空隙复用、输出别名链、共享输入、溢出和缓冲区边界。
 
 `Trace.PlannedSpansShareOneArenaAcrossLayersButNeverAcrossSequences` 检查实际输出地址及重置复用。`DecoderLayer.SplitAndFusedProjectionsGiveTheSameFourLayers` 用 NaN 填充工作区后对照分离与融合投影。
+
+`debug_cli` 对照 `lumen memory` 的字节区间和 `lumen trace` 的实际工作区大小。HTML 每层只在首个位置保存一次规划，未完成的 Trace 不显示规划页。独立的静态报告可在前向失败时继续查看布局。
