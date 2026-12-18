@@ -16,6 +16,7 @@
 - M6 默认启用分页和状态池，可按模型选择[前缀快照与内存预算](README.md#m6-分页缓存与前缀复用)。
 - CPU、单卡 CUDA 均可通过 `--flash-attn on|off` 切换[手写 FlashAttention](bench/flash-attention.md)，默认关闭。保留标准全注意力路径作为数值和性能对照。
 - [模型与计算图](examples/graph-model.md)已接入 GGUF 架构分派、CPU 和 CUDA 解码层。用 `lumen graph` 查看依赖，用独立的课堂示例练习自定义算子和模型注册。
+- [教学调试工具](examples/debugging.md)已支持 CPU 解码层逐算子跟踪、静态与运行时离线可视化、JSON、DOT 和 Chrome Trace 导出。静态图和运行时共用节点编号，支持非有限值检查、分级日志与异常链。回归覆盖[观测接口](tests/trace_test.cpp)和[命令行报告](tests/debug.cmake)。
 - 已完成阶段的运行方式和验收记录见 [README](README.md#交付路线与验收)。
 
 ## 近期执行顺序

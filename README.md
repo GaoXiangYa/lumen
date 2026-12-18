@@ -4,7 +4,7 @@ Lumen 是面向教学的 C++20 大模型推理引擎，目标是让读者能从�
 
 **已支持 CPU 与[单卡 CUDA](#单卡-cuda-推理) 的多轮流式对话和性能基准。** Lumen 可以执行 Qwen3.5-0.8B 的全部 24 层，输入聊天消息、原始文本或 token ID，逐步查看候选分数，按贪心或随机采样续写。已验证 0.8B 的 BF16 和 FP16 两份 GGUF，按张量读取 BF16、F16 或 F32 权重，使用 FP32 计算和缓存。支持[手写 FlashAttention](#手写-flashattention)、[多请求调度与批量解码](#m5-多请求推理)、[分页缓存与前缀复用](#m6-分页缓存与前缀复用)，保留前四层跟踪实验。
 
-想学习如何新增模型，可以直接从[模型与计算图实验](examples/graph-model.md)开始。只需 CPU 和测试生成的微型 GGUF。
+建议先做[算子调试实验](examples/debugging.md)，从离线计算图找到第一个 NaN。想新增模型，可以接着做[模型与计算图实验](examples/graph-model.md)。两项实验只需 CPU 和测试生成的微型 GGUF。
 
 ## 直接对话
 
@@ -708,6 +708,18 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 | 卷积历史 | 18 层 × 3 步 × 6144 通道 × 4 字节 | 约 1.27 MiB |
 
 因此 4096 个位置的状态约为 **67.27 MiB**，另计权重、临时缓冲区和运行库开销。当前 CPU 和 CUDA 后端均使用 FP32 KV，KV 部分翻倍，4096 个位置的三项状态数据合计约 115.27 MiB。运行时按需增长，实际分配按整页计算。[4096 个位置的 CUDA 实验](eval/README.md#单卡-cuda-对照)同时记录了进程显存用量。
+
+## 算子 Trace 与可视化
+
+在测试生成微型模型后运行以下命令，直接用浏览器打开导出的 HTML。选择输入位置和解码层，点击节点查看输入依赖、输出形状、统计量和耗时。
+
+```sh
+./build/lumen graph build/tests/deep.gguf --format html > graph.html
+./build/lumen trace build/tests/deep.gguf --ids 0,1 --format html --check-finite > trace.html
+./build/lumen trace build/tests/deep.gguf --ids 0 --layer 3 --format json --log-level debug > layer.json 2> trace.log
+```
+
+原有逐层摘要保持不变。加 `--trace-ops` 可在终端查看逐算子结果。`--check-finite` 遇到 NaN 或无穷时记录首个异常节点并停止。详见[调试实验](examples/debugging.md)，包括数值复算、异常样本、日志级别、Chrome Trace、Graphviz 和 C++ 回调。
 
 ## 模型与计算图
 
