@@ -90,4 +90,49 @@ TEST(MemoryPlan, InPlaceResultsRetainTheirAllocationUntilTheirOwnLastUse) {
     EXPECT_EQ(p.arena_size(), 8U);
     EXPECT_EQ(p.separate_size(), 12U);
 }
+TEST(MemoryPlan, BestFitLeavesTheLargerGapForScratch) {
+    Graph g{1};
+    const auto a = g.add(Op::linear, 8, {0});
+    const auto b = g.add(Op::linear, 2, {a});
+    const auto c = g.add(Op::linear, 4, {a});
+    const auto d = g.add(Op::linear, 2, {a, b, c});
+    const auto e = g.add(Op::linear, 4, {b, d});
+    (void)g.add(Op::linear, 1, {e});
+    const MemoryPlan::Request requests[] = {{e, "wide", 8}};
+    MemoryPlan first{g, allow, {}, requests};
+    auto best = first.replan({lumen::FitStrategy::best_fit});
+    EXPECT_EQ(first.value(e).offset, 0U);
+    EXPECT_EQ(best.value(e).offset, 10U);
+    EXPECT_EQ(first.value(e).scratch[0].offset, 16U);
+    EXPECT_EQ(best.value(e).scratch[0].offset, 0U);
+    EXPECT_EQ(first.arena_size(), 24U);
+    EXPECT_EQ(best.arena_size(), 16U);
+    EXPECT_EQ(first.peak_live(), best.peak_live());
+}
+
+TEST(MemoryPlan, AlignedScratchExpiresAndAlsoWorksOnExternalOutput) {
+    Graph g{1};
+    auto a = g.add(Op::linear, 3, {0});
+    auto b = g.add(Op::linear, 2, {a});
+    auto c = g.add(Op::linear, 1, {b});
+    const MemoryPlan::Request requests[] = {{a, "x", 3}, {a, "y", 2}, {c, "last", 3}};
+    MemoryPlan p{g, allow, {.alignment = 64}, requests};
+    EXPECT_EQ(p.value(a).scratch[0].offset, 16U);
+    EXPECT_EQ(p.value(a).scratch[1].offset, 32U);
+    EXPECT_EQ(p.value(b).offset, 16U);
+    EXPECT_EQ(p.value(c).scratch[0].offset, 0U);
+    EXPECT_EQ(p.arena_size(), 34U);
+    EXPECT_EQ(p.peak_live(), 8U);
+    alignas(64) float storage[35]{};
+    EXPECT_EQ(p.scratch(a, 0, storage).data(), storage + 16);
+    EXPECT_THROW((void)p.scratch(a, 0, std::span{storage}.subspan(1)), std::invalid_argument);
+    EXPECT_THROW((void)p.scratch(a, 0, {}), std::length_error);
+    EXPECT_THROW((void)p.replan({.alignment = 12}), std::invalid_argument);
+    EXPECT_THROW((void)p.replan({.alignment = 0}), std::invalid_argument);
+    const MemoryPlan::Request invalid[] = {{0, "x", 1}};
+    EXPECT_THROW((void)MemoryPlan(g, allow, {}, invalid), std::invalid_argument);
+    const MemoryPlan::Request huge[] = {
+        {a, "x", std::numeric_limits<std::size_t>::max() / sizeof(float) - 3}};
+    EXPECT_THROW((void)MemoryPlan(g, allow, {.alignment = 64}, huge), std::overflow_error);
+}
 } // namespace
