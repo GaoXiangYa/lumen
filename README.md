@@ -715,9 +715,11 @@ lumen generate model.gguf --device cuda --prompt "春天的第一场雨" --max-n
 
 ```sh
 ./build/lumen graph build/tests/deep.gguf --format html > graph.html
-./build/lumen trace build/tests/deep.gguf --ids 0,1 --format html --check-finite > trace.html
+./build/lumen trace build/tests/deep.gguf --ids 0,1,2,1,0 --page-tokens 2 --format html --check-finite > trace.html
 ./build/lumen trace build/tests/deep.gguf --ids 0 --layer 3 --format json --log-level debug > layer.json 2> trace.log
 ```
+
+打开 `trace.html`，切换到**历史状态**，点击播放或按箭头单步前进。第 3 层 KV Cache 每步追加一对 K、V，第 0 层 DeltaNet 则滑动卷积窗口、更新固定大小的矩阵。点击矩阵中的格子可以连续观察衰减、写入修正和本步差值。详见[五个 token 的历史状态实验](examples/debugging.md#2-追踪五个-token-的历史状态)。
 
 原有逐层摘要保持不变。加 `--trace-ops` 可在终端查看逐算子结果。`--check-finite` 遇到 NaN 或无穷时记录首个异常节点并停止。详见[调试实验](examples/debugging.md)，包括数值复算、异常样本、日志级别、Chrome Trace、Graphviz 和 C++ 回调。
 
