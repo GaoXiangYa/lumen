@@ -92,6 +92,7 @@ auto CpuModel::create_sequence() -> std::unique_ptr<BackendSequence> {
 auto CpuModel::cache_stats() const -> CacheStats { return impl_->cache.stats(); }
 void CpuModel::clear_cache() { impl_->cache.clear(); }
 
+auto CpuModel::layer_count() const -> std::size_t { return impl_->config.layers.size(); }
 auto CpuModel::hidden_size() const -> std::size_t { return impl_->config.hidden; }
 auto CpuModel::vocab_size() const -> std::size_t { return impl_->config.vocab; }
 auto CpuModel::max_context() const -> std::size_t { return impl_->config.max_context; }

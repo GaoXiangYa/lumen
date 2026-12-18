@@ -206,6 +206,9 @@ auto make_gguf(Sample sample) -> std::string {
                 }
                 u32(data, std::bit_cast<std::uint32_t>(one ? 1.F : 0.F));
             }
+        } else if (sample == Sample::nonfinite && name == "blk.0.attn_norm.weight") {
+            u32(data, 0x7fc00000U); // Inject a quiet NaN into the first RMSNorm only.
+            data.resize(data.size() + bytes - sizeof(float));
         } else if (decoder && name.starts_with("blk.")) {
             // A deterministic, nonzero stream shared by split and fused layouts.
             // The running element index ignores GGUF alignment padding.

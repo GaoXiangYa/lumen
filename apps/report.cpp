@@ -1,0 +1,207 @@
+#include "report.hpp"
+#include "report_html.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+
+namespace lumen::cli {
+namespace {
+constexpr std::string_view marker = "<!--DATA-->";
+constexpr auto split = html.find(marker);
+static_assert(split != html.npos);
+
+// Names are also embedded in a non-executable HTML script element.
+void quote(std::ostream& out, std::string_view value) {
+    constexpr auto hex = "0123456789abcdef";
+    out << '"';
+    for (const char ch : value) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 32 || c == '<' || c == '>' || c == '&')
+            out << "\\u00" << hex[c >> 4] << hex[c & 15];
+        else {
+            if (ch == '"' || ch == '\\')
+                out << '\\';
+            out << ch;
+        }
+    }
+    out << '"';
+}
+
+void node_fields(std::ostream& out, const GraphNodeView& node) {
+    out << R"("layer":)" << node.layer << R"(,"id":)" << node.id << R"(,"op":)";
+    quote(out, node.op);
+    out << R"(,"shape":[)" << node.width << R"(],"inputs":[)";
+    bool comma = false;
+    for (const auto id : node.inputs) {
+        if (comma)
+            out << ',';
+        out << id;
+        comma = true;
+    }
+    out << ']';
+}
+
+void stats_fields(std::ostream& out, const TensorStats& s) {
+    const auto number = [&](double value) {
+        if (s.finite)
+            out << value;
+        else
+            out << "null";
+    };
+    out << R"(,"dtype":"f32","stride":[1],"min":)";
+    number(s.min);
+    out << R"(,"max":)";
+    number(s.max);
+    out << R"(,"mean":)";
+    number(s.mean);
+    out << R"(,"stddev":)";
+    number(s.stddev);
+    out << R"(,"l2":)";
+    number(s.l2);
+    out << R"(,"finite":)" << s.finite << R"(,"nan":)" << s.nan << R"(,"pos_inf":)" << s.pos_inf
+        << R"(,"neg_inf":)" << s.neg_inf;
+}
+} // namespace
+
+Report::Report(std::ostream& out, const Diagnostics& log, ReportOptions options, bool trace)
+    : out_(out), log_(log), options_(options), origin_(OperatorTrace::Clock::now()) {
+    const auto format = options.format;
+    if (format == "text")
+        return;
+    if (format == "dot") {
+        out_ << "digraph Lumen {\n  rankdir=TB;\n  node [shape=box,style=rounded];\n";
+        return;
+    }
+    out_ << std::setprecision(std::numeric_limits<double>::max_digits10);
+    if (format == "html")
+        out_ << html.substr(0, split);
+    if (format == "chrome")
+        out_ << R"({"traceEvents":[)";
+    else
+        out_ << R"({"kind":")" << (trace ? "trace" : "graph") << R"(","events":[)";
+}
+
+void Report::separate() {
+    if (!first_)
+        out_ << ',';
+    first_ = false;
+}
+
+void Report::graph_node(const GraphNodeView& node) {
+    if (options_.layer && node.layer != *options_.layer)
+        return;
+    if (options_.format == "dot") {
+        const auto id = [&](std::size_t i) { out_ << 'L' << node.layer << '_' << i; };
+        if (!node.id) {
+            if (!first_)
+                out_ << "  }\n  L" << node.layer - 1 << '_' << last_node_ << " -> L" << node.layer
+                     << "_0 [style=dashed];\n";
+            first_ = false;
+            out_ << "  subgraph cluster_" << node.layer << " {\n    label=\"Layer " << node.layer
+                 << "\";\n";
+        }
+        out_ << "    ";
+        last_node_ = node.id;
+        id(node.id);
+        out_ << " [label=";
+        quote(out_, "%" + std::to_string(node.id) + " " + std::string{node.op} + " [" +
+                        std::to_string(node.width) + "]");
+        out_ << "];\n";
+        for (auto input : node.inputs) {
+            out_ << "    ";
+            id(input);
+            out_ << " -> ";
+            id(node.id);
+            out_ << ";\n";
+        }
+    } else if (options_.format == "text") {
+        if (!node.id)
+            out_ << "block " << node.layer << '\n';
+        out_ << "  %" << node.id << " = " << node.op;
+        for (auto input : node.inputs)
+            out_ << " %" << input;
+        out_ << " [" << node.width << "]\n";
+    } else {
+        separate();
+        out_ << '{';
+        node_fields(out_, node);
+        out_ << '}';
+    }
+}
+
+void Report::observe(const OperatorTrace& event) {
+    const auto& node = event.node;
+    const auto values = event.output;
+    const auto s = tensor_stats(values);
+    const auto first_bad =
+        s.finite == values.size()
+            ? values.end()
+            : std::ranges::find_if(values, [](float x) { return !std::isfinite(x); });
+    const double us = std::chrono::duration<double, std::micro>(event.elapsed).count();
+    const double start = std::chrono::duration<double, std::micro>(event.start - origin_).count();
+    if (options_.format == "text") {
+        out_ << "position=" << event.position << " token=" << event.token << " layer=" << node.layer
+             << " %" << node.id << " " << node.op << " f32[" << node.width << "] stride=1";
+        if (s.finite)
+            out_ << " min=" << s.min << " max=" << s.max << " mean=" << s.mean
+                 << " stddev=" << s.stddev << " L2=" << s.l2;
+        else
+            out_ << " no finite values";
+        out_ << " nan=" << s.nan << " +inf=" << s.pos_inf << " -inf=" << s.neg_inf << " us=" << us
+             << '\n';
+    } else {
+        separate();
+        const bool chrome = options_.format == "chrome";
+        if (chrome) {
+            out_ << R"({"ph":"X","pid":1,"tid":1,"cat":"cpu","name":)";
+            quote(out_, node.op);
+            out_ << R"(,"ts":)" << start << R"(,"dur":)" << us << R"(,"args":)";
+        }
+        out_ << R"({"position":)" << event.position << R"(,"token":)" << event.token
+             << R"(,"start_us":)" << start << R"(,"duration_us":)" << us << ',';
+        node_fields(out_, node);
+        stats_fields(out_, s);
+        if (first_bad != values.end())
+            out_ << R"(,"first_nonfinite":)" << first_bad - values.begin();
+        if (options_.values) {
+            out_ << R"(,"values":[)";
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (i)
+                    out_ << ',';
+                if (std::isfinite(values[i]))
+                    out_ << values[i];
+                else
+                    out_ << "null";
+            }
+            out_ << ']';
+        }
+        out_ << (chrome ? "}}" : "}");
+    }
+    if (first_bad != values.end()) {
+        const auto detail = "non-finite value at index " +
+                            std::to_string(first_bad - values.begin()) + " (" +
+                            std::to_string(*first_bad) + ")";
+        if (options_.check_finite)
+            throw std::runtime_error(detail);
+        log_.warn("position=", event.position, " layer=", node.layer, " node=%", node.id,
+                  " op=", node.op, " ", detail);
+    }
+}
+
+void Report::finish(bool complete) {
+    if (options_.format == "text")
+        return;
+    if (options_.format == "dot") {
+        if (!first_)
+            out_ << "  }\n";
+        out_ << "}\n";
+        return;
+    }
+    out_ << R"(],"complete":)" << (complete ? "true" : "false") << '}';
+    if (options_.format == "html")
+        out_ << html.substr(split + marker.size());
+    out_ << '\n';
+}
+} // namespace lumen::cli

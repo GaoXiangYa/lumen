@@ -1,5 +1,6 @@
 #include "arguments.hpp"
 #include "device.hpp"
+#include "diagnostics.hpp"
 #include "utf8_stream.hpp"
 #include <lumen/chat_template.hpp>
 #include <lumen/engine.hpp>
@@ -48,6 +49,7 @@ auto is_terminal() -> bool {
 }
 
 struct Config {
+    lumen::cli::Diagnostics log{"lumen-cli"};
     std::filesystem::path model;
     std::optional<std::string> system, prompt;
     lumen::ChatOptions chat;
@@ -78,13 +80,14 @@ auto positive(std::string_view flag, std::string_view value) -> std::size_t {
 
 auto parse(int argc, char** argv) -> Config {
     Config config;
+    config.log.configure(argc, argv);
     lumen::cli::SamplingArgs sampling;
     config.generation.max_new_tokens = 256;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
-            std::cout << usage << lumen::cli::device_usage << lumen::cli::sampling_usage
-                      << commands;
+            std::cout << usage << lumen::cli::log_usage << lumen::cli::device_usage
+                      << lumen::cli::sampling_usage << commands;
             std::exit(0);
         }
         if (flag == "--show-reuse" && !config.show_reuse) {
@@ -149,7 +152,10 @@ class ReplyGuard {
     ReplyGuard() {
         interrupted = 0;
         previous_ = std::signal(SIGINT, interrupt);
-        if (waiting_) {
+    }
+    void show_status() {
+        if (is_terminal()) {
+            waiting_ = true;
             std::cerr << "Processing..." << std::flush;
         }
     }
@@ -167,16 +173,18 @@ class ReplyGuard {
     }
 
   private:
-    bool waiting_ = is_terminal();
+    bool waiting_ = false;
     void (*previous_)(int);
 };
 
 class Conversation {
   public:
     explicit Conversation(const Config& config)
-        : chat_{lumen::ChatTemplate::from_gguf(config.model)}, tokenizer_{config.model},
-          engine_{config.device.open(config.model)}, session_{engine_.start_session()},
-          options_{config.generation}, chat_options_{config.chat}, show_reuse_{config.show_reuse} {
+        : log_{config.log}, chat_{lumen::ChatTemplate::from_gguf(config.model)},
+          tokenizer_{config.model}, engine_{config.device.open(config.model)},
+          session_{engine_.start_session()}, options_{config.generation},
+          chat_options_{config.chat}, show_reuse_{config.show_reuse} {
+        log_.info("backend=", engine_.backend_info().name, " context=", engine_.max_context());
         if (options_.context && *options_.context > engine_.max_context()) {
             throw std::invalid_argument("context exceeds model limit of " +
                                         std::to_string(engine_.max_context()));
@@ -217,11 +225,15 @@ class Conversation {
                 answer += text;
             }
         };
+        log_.debug("prompt_tokens=", ids.size(), " history_messages=", history_.size());
+        guard.show_status();
         const auto result = session_.generate(ids, options);
         guard.clear_status();
         if (!answer.ends_with('\n')) {
             std::cout << '\n' << std::flush;
         }
+        log_.info("generated=", result.tokens.size(), " reused=", result.reused_tokens,
+                  " prefill=", ids.size() - result.reused_tokens);
         if (result.stop_reason == lumen::StopReason::cancelled) {
             std::cerr << "[cancelled]\n";
             return;
@@ -240,6 +252,7 @@ class Conversation {
     }
 
   private:
+    lumen::cli::Diagnostics log_;
     lumen::ChatTemplate chat_;
     lumen::Tokenizer tokenizer_;
     lumen::Engine engine_;
@@ -300,7 +313,9 @@ auto run(const Config& config) -> int {
                 conversation.reply(line);
             }
         } catch (const std::exception& error) {
-            std::cerr << "lumen-cli: " << error.what() << '\n';
+            config.log.error(error, "turn | ");
+            if (!std::cout)
+                return 1;
             if (!terminal) {
                 status = 1;
             }
@@ -314,14 +329,16 @@ auto main(int argc, char** argv) -> int {
     try {
         config = parse(argc, argv);
     } catch (const std::invalid_argument& error) {
-        std::cerr << "lumen-cli: " << error.what() << '\n'
-                  << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
+        config.log.error(error);
+        std::cerr << usage << lumen::cli::log_usage << lumen::cli::device_usage
+                  << lumen::cli::sampling_usage;
         return 2;
     }
     try {
+        std::cout.exceptions(std::ios::badbit | std::ios::failbit);
         return run(config);
     } catch (const std::exception& error) {
-        std::cerr << "lumen-cli: " << error.what() << '\n';
+        config.log.error(error, config.model, " | ");
         return 1;
     }
 }

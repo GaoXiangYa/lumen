@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lumen · 解码层实验室</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#142d36;--muted:#526b73;--line:#d6e0e1;--teal:#06776c;--mono:ui-monospace,Consolas,monospace}
+body{margin:0;background:#f2f6f6;color:var(--ink);font:14px/1.55 system-ui,"Noto Sans CJK SC",sans-serif}
+header{background:#102d37;color:white;padding:17px 0}
+main,header>div{width:min(1180px,94%);margin:auto}
+.flex{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.logo{display:inline-grid;place-items:center;background:#86edcb;color:#123942;border-radius:9px;width:31px;height:31px;font:bold 22px var(--mono)}
+.brand{font:bold 19px var(--mono);letter-spacing:1px}
+#mode{color:#a7dcd3;border-left:1px solid #546d73;padding-left:14px}
+main{padding:23px 0 38px}
+h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:-.5px}h2{font-size:16px}
+.muted,small,label{color:var(--muted)}small{font-size:12px}
+#controls{margin:0 0 18px;justify-content:space-between}
+label{display:flex;align-items:center;gap:7px}select,button{font:inherit;color:inherit;cursor:pointer}
+select,button.link{background:white;border:1px solid #b9cccf;border-radius:7px;padding:6px 10px;color:var(--ink)}
+button.link{color:var(--teal);font:13px var(--mono);margin:3px 5px 3px 0}
+button.link:hover,select:hover{border-color:var(--teal)}
+#layout{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(368px,1fr);gap:18px;align-items:start}
+.panel{background:white;border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:0 3px 12px #17323c04}
+.pad,.head{padding:17px 21px}
+.head{border-bottom:1px solid var(--line);justify-content:space-between}
+#map{background:radial-gradient(#cedcde .8px,transparent 1px) 0 0/16px 16px,#f9fbfb;padding:10px}
+svg{display:block;width:100%;max-width:592px;margin:auto}
+.edge{stroke:#8ca3aa;stroke-width:1.5;fill:none;marker-end:url(#arrow)}
+.skip{stroke-dasharray:5 4}.hot{stroke:var(--teal);stroke-width:2.4;marker-end:url(#active)}
+.node{cursor:pointer;outline:none}
+.node rect{fill:white;stroke:#b8cbd0;stroke-width:1.2}
+.node text{fill:var(--ink);font:600 13px var(--mono)}
+.node .number{fill:#627981;font-weight:400}
+.node .width{fill:var(--teal);font-size:12px;font-weight:400}
+.node.related rect,.node:hover rect,.node:focus rect{stroke:var(--teal);stroke-width:2;fill:#e6faf5}
+.node.selected rect{fill:#096f66;stroke:#07574d}
+.node.selected text{fill:white}
+.node.bad rect{stroke:#cc432e;stroke-width:3}
+#detail{margin-bottom:16px}
+#op{font:600 20px var(--mono);overflow-wrap:anywhere}
+#tag{font:12px var(--mono);padding:4px 8px;border-radius:6px;color:#066958;background:#dff5ee}
+#hint{margin:11px 0 15px;color:#415f67}
+#meta{font:13px var(--mono);border-block:1px solid var(--line);padding:11px 0;margin:10px 0 14px}
+#stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px 6px}
+#stats b{display:block;font:600 14px var(--mono);margin-top:2px}
+#status{margin-top:14px;font-size:13px;color:var(--teal)}
+#problem,#status.warning{background:#fff1e6;color:#9c3518;border-radius:7px;padding:9px 12px;margin-bottom:12px}
+#bars{padding:7px 12px 12px}
+.bar{background:none;border:0;width:100%;display:grid;grid-template-columns:1fr minmax(48px,29%) 73px;align-items:center;gap:8px;text-align:left;padding:7px;border-radius:6px;font:12px var(--mono)}
+.bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar i{height:8px;background:#e5eeef;border-radius:2px}.bar em{display:block;height:100%;background:#5aa699;border-radius:2px}
+.bar strong{text-align:right;font-weight:500}
+.bar:hover,.bar.selected{background:#e3f4f0}.bar.selected em{background:#006d60}
+footer{margin-top:14px;color:var(--muted);font-size:13px}
+[hidden]{display:none!important}
+@media(max-width:880px){#layout{grid-template-columns:1fr}.pad,.head{padding:14px}.bar{grid-template-columns:1fr 20% 65px}}
+</style>
+</head>
+<body>
+<header><div class="flex"><span class="logo">L</span><span class="brand">LUMEN</span><span id="mode"></span></div></header>
+<main>
+<div id="controls" class="flex"><h1>解码层实验室</h1><div class="flex">
+<label id="posLabel">输入位置 <select id="pos"></select></label>
+<label>解码层 <select id="layer"></select></label>
+</div></div>
+<div id="problem" hidden></div>
+<div id="layout">
+<section class="panel"><div class="head flex"><h2 id="block"></h2><small>点击节点查看详情 · 虚线为残差连接</small></div><div id="map"></div></section>
+<aside><section class="panel pad" id="detail">
+<div class="flex"><span id="tag"></span><h2 id="op"></h2></div>
+<p id="hint"></p><div class="muted">输入节点 <span id="parents"></span></div>
+<div class="muted">后续节点 <span id="children"></span></div>
+<div id="meta"></div><div id="stats"></div><div id="status"></div>
+</section>
+<section class="panel" id="times"><div class="head flex"><h2>算子耗时</h2><small id="total"></small></div><div id="bars"></div></section>
+</aside>
+</div>
+<footer id="foot"></footer>
+</main>
+<script type="application/json" id="report"><!--DATA--></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("report").textContent);
+const live = data.kind === "trace";
+$("mode").textContent = live ? "CPU  /  算子追踪" : "模型结构  /  静态计算图";
+$("posLabel").hidden = $("times").hidden = !live;
+$("foot").textContent = live
+    ? "每层 %0 是输入。统计只计算有限值，耗时按单次执行计，不含统计和报告写入。请用 lumen-bench 比较性能。"
+    : "图中 [N] 表示每个位置的输出宽度。用 lumen trace 加上 --format html 查看真实输入的数值和耗时。";
+const explanations = {
+    input:"本层的输入向量。第 0 层来自词嵌入，其余层来自上一层的输出。",
+    DeltaNet:"结合卷积历史更新递推矩阵，保留过去 token 的信息。观察下一位置的结果如何变化。",
+    FullAttention:"根据查询与历史键的匹配分数对值加权。因果掩码只允许访问当前及更早的位置。",
+    SwiGLU:"对 Gate 应用 SiLU，再与 Up 按元素相乘。两个输入必须等宽。",
+    RMSNorm:"按均方根缩放各特征，再乘以学习得到的权重。观察归一化前后的 L2 范数。",
+    Add:"把当前分支与跳过中间计算的残差向量相加。沿虚线可以找到保留下来的输入。",
+    Linear:"权重矩阵的每一行与输入做点积，产生一个输出特征。对比输入和输出宽度。"
+};
+function el(tag, text) {
+    const n = document.createElement(tag);
+    n.textContent = text;
+    return n;
+}
+function svg(tag, attrs, text) {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k,v] of Object.entries(attrs)) n.setAttribute(k,v);
+    if (text !== undefined) n.textContent = text;
+    return n;
+}
+const fmt = x => x == null ? "—" : Number(x.toPrecision(5)).toString();
+const bad = n => n.nan + n.pos_inf + n.neg_inf > 0;
+const groups = new Map();
+for (const n of data.events) {
+    const p = n.position ?? 0;
+    if (!groups.has(p)) {
+        groups.set(p,new Map());
+        $("pos").add(new Option(p+" · ID "+n.token,p));
+    }
+    const layers = groups.get(p);
+    if (!layers.has(n.layer)) layers.set(n.layer,[]);
+    layers.get(n.layer).push(n);
+}
+let current = [], chosen = 0;
+function jump(id) { chosen = id; render(); }
+function links(target, ids) {
+    target.replaceChildren();
+    if (!ids.length) target.textContent = "—";
+    for (const id of ids) {
+        const b = el("button","%"+id);
+        b.className = "link";
+        b.onclick = () => jump(id);
+        target.append(b);
+    }
+}
+function draw(n) {
+    const levels = [], xy = [];
+    for (const v of current) {
+        const rank = v.inputs.length ? Math.max(...v.inputs.map(i => xy[i].rank))+1 : 0;
+        (levels[rank] ??= []).push(v);
+        xy.push({rank,y:30+rank*63});
+    }
+    for (const row of levels) row.forEach((v,i) => {
+        xy[v.id].half = row.length === 1 ? 163 : 127;
+        xy[v.id].x = row.length === 1 ? 302 : (i ? 438 : 166);
+    });
+    const root = svg("svg",{viewBox:"0 0 604 "+levels.length*63,"aria-label":"算子依赖图"});
+    const defs = svg("defs",{});
+    for (const [id,fill] of [["arrow","#8ca3aa"],["active","#06776c"]]) {
+        const marker = svg("marker",{id,viewBox:"0 0 8 8",refX:7,refY:4,markerWidth:5,markerHeight:5,orient:"auto"});
+        marker.append(svg("path",{d:"M0 0L8 4L0 8Z",fill}));
+        defs.append(marker);
+    }
+    root.append(defs);
+    for (const v of current) for (const i of v.inputs) {
+        const a=xy[i], b=xy[v.id], skip=b.rank-a.rank>1;
+        const mid=(a.y+b.y)/2, side=i===0 ? -1 : 1, lane=302+side*288;
+        const d=skip ? "M"+(a.x+a.half*side)+" "+a.y+"H"+lane+"V"+b.y+"H"+(b.x+(b.half+1)*side)
+                     : "M"+a.x+" "+(a.y+20)+"V"+mid+"H"+b.x+"V"+(b.y-21);
+        root.append(svg("path",{d,class:"edge"+(skip?" skip":"")+(v.id===chosen||i===chosen?" hot":"")}));
+    }
+    for (const v of current) {
+        const {x,y,half}=xy[v.id];
+        const related=n.inputs.includes(v.id)||v.inputs.includes(n.id);
+        const g=svg("g",{class:"node"+(chosen===v.id?" selected":related?" related":"")+(bad(v)?" bad":""),
+            tabindex:0,role:"button","aria-label":"%"+v.id+" "+v.op,transform:"translate("+x+" "+y+")"});
+        g.append(svg("rect",{x:-half,y:-20,width:2*half,height:40,rx:8}),
+                 svg("text",{x:11-half,y:5,class:"number"},"%"+v.id),
+                 svg("text",{x:44-half,y:5},v.op),
+                 svg("text",{x:half-11,y:5,"text-anchor":"end",class:"width"},"["+v.shape[0]+"]"));
+        g.onclick=()=>jump(v.id);
+        g.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();jump(v.id);$("map").querySelector(".selected").focus();}};
+        root.append(g);
+    }
+    $("map").replaceChildren(root);
+}
+function render() {
+    const n=current[chosen];
+    $("op").textContent=n.op;
+    $("tag").textContent="%"+chosen;
+    $("hint").textContent=explanations[n.op.split("(")[0]] || "";
+    links($("parents"),n.inputs);
+    links($("children"),current.filter(v=>v.inputs.includes(chosen)).map(v=>v.id));
+    $("meta").textContent="shape ["+n.shape+"]"+(live?"   ·   f32   ·   stride [1]":"");
+    draw(n);
+    if (!live) return;
+    $("stats").replaceChildren();
+    for (const [key,label] of [["min","最小值"],["max","最大值"],["mean","均值"],["stddev","标准差"],["l2","L2 范数"],["duration_us","耗时 / µs"]]) {
+        const box=el("div","");
+        box.append(el("small",label),el("b",fmt(n[key])));
+        $("stats").append(box);
+    }
+    $("status").className=bad(n)?"warning":"";
+    $("status").textContent="有限值 "+n.finite+" / "+n.shape[0]+"　NaN "+n.nan+"　+Inf "+n.pos_inf+"　−Inf "+n.neg_inf;
+    if (bad(n)) $("status").textContent+="　首个异常下标 "+n.first_nonfinite;
+    const ops=current.slice(1);
+    const peak=Math.max(.0001,...ops.map(v=>v.duration_us));
+    $("total").textContent="合计 "+fmt(ops.reduce((a,v)=>a+v.duration_us,0))+" µs";
+    $("bars").replaceChildren();
+    for (const v of ops) {
+        const bar=el("button","");
+        bar.className="bar"+(v.id===chosen?" selected":"");
+        const track=el("i",""), fill=el("em","");
+        fill.style.width=(100*v.duration_us/peak)+"%";
+        track.append(fill);
+        bar.append(el("span","%"+v.id+" "+v.op),track,el("strong",fmt(v.duration_us)));
+        bar.onclick=()=>jump(v.id);
+        $("bars").append(bar);
+    }
+}
+function showLayer(keep=false) {
+    const previous=keep ? current[chosen]?.op : null;
+    current=groups.get(+$("pos").value).get(+$("layer").value);
+    const attention=current.find(v=>["DeltaNet","FullAttention"].includes(v.op));
+    $("block").textContent="Layer "+current[0].layer+" · "+(attention?.op || "局部图");
+    jump(current.find(bad)?.id ?? current.find(n=>n.op===previous)?.id ?? attention?.id ?? 0);
+}
+function showPosition() {
+    const layers=groups.get(+$("pos").value), last=+$("layer").value;
+    $("layer").replaceChildren();
+    for (const i of layers.keys()) $("layer").add(new Option("Layer "+i,i));
+    if (layers.has(last)) $("layer").value=last;
+    showLayer(true);
+}
+$("pos").onchange=showPosition;
+$("layer").onchange=()=>showLayer();
+const failure=data.events.find(bad);
+if (!data.complete || failure) {
+    $("problem").hidden=false;
+    $("problem").textContent=(data.complete?"":"执行未完成。")+(failure?"首个非有限值出现在位置 "+failure.position+"，第 "+failure.layer+" 层 %"+failure.id+" "+failure.op+"，元素下标 "+failure.first_nonfinite:"请查看终端的错误信息。");
+    if (failure) {
+        $("pos").value=failure.position;
+        $("layer").add(new Option("Layer "+failure.layer,failure.layer));
+    }
+}
+if (groups.size) showPosition();
+else $("layout").hidden=true;
+</script>
+</body>
+</html>

@@ -1,5 +1,6 @@
 #include "arguments.hpp"
 #include "device.hpp"
+#include "report.hpp"
 #ifdef LUMEN_CHAT
 #include <lumen/chat_template.hpp>
 #endif
@@ -29,7 +30,7 @@ constexpr std::string_view usage =
     "Usage: lumen inspect MODEL.gguf [--context N] [--tensors]\n"
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
     "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
-    "       lumen graph MODEL.gguf\n"
+    "       lumen graph MODEL.gguf [--layer N] [--format text|dot|json|html]\n"
 #ifdef LUMEN_TOKENIZER
     "       lumen trace MODEL.gguf --text TEXT [--literal] [--layers N] [--flash-attn on|off]\n"
     "       lumen generate MODEL.gguf --prompt TEXT [options]\n"
@@ -42,6 +43,8 @@ constexpr std::string_view usage =
     "  Chat: auto follows the GGUF template. --show-prompt prints rendered text to stderr.\n"
 #endif
     "       lumen trace MODEL.gguf --ids ID,ID,... [--layers N] [--flash-attn on|off]\n"
+    "  Trace: [--trace-ops] [--layer N] [--format text|json|html|chrome] [--check-finite]\n"
+    "         [--values] includes full tensors in JSON. Layer IDs start at 0.\n"
     "       lumen embed MODEL.gguf --ids ID,ID,...\n"
     "       lumen project MODEL.gguf --hidden X,X,...\n"
     "       lumen generate MODEL.gguf --ids ID,ID,... [options]\n"
@@ -112,32 +115,124 @@ auto tokenize(const char* path, Args args) -> std::vector<lumen::TokenId> {
 }
 #endif
 
-void trace(const char* path, Args args) {
+struct ViewArgs {
+    lumen::cli::ReportOptions report;
     std::optional<std::size_t> layers;
     lumen::cli::DeviceArgs device;
-    while (args.size() >= 4) {
-        const std::string_view flag = args[args.size() - 2];
-        if (flag == "--layers" && !layers)
-            layers = positive_number(args.back(), "--layers requires a positive integer");
-        else if (flag != "--flash-attn" || !device.parse(flag, args.back()))
-            throw UsageError("invalid or duplicate trace option: " + std::string{flag});
-        args = args.first(args.size() - 2);
+    bool ops = false;
+};
+
+auto view_options(Args args, bool trace) -> ViewArgs {
+    ViewArgs view;
+    auto& report = view.report;
+    bool format = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view flag = args[i];
+        if (trace && flag == "--trace-ops" && !view.ops) {
+            view.ops = true;
+            continue;
+        }
+        if (trace && flag == "--check-finite" && !report.check_finite) {
+            report.check_finite = true;
+            continue;
+        }
+        if (trace && flag == "--values" && !report.values) {
+            report.values = true;
+            continue;
+        }
+        if (++i == args.size())
+            throw UsageError(
+                std::string{trace ? "missing value for trace option: "
+                                  : "graph expects only a GGUF path and valid options: "} +
+                std::string{flag});
+        const std::string_view value = args[i];
+        if (flag == "--format" && !format) {
+            format = true;
+            report.format = value;
+            if (value != "text" && value != "json" && value != "html" &&
+                value != (trace ? "chrome" : "dot"))
+                throw UsageError(trace ? "trace --format expects text, json, html or chrome"
+                                       : "graph --format expects text, json, html or dot");
+        } else if (flag == "--layer" && !report.layer) {
+            report.layer = parse_number<std::uint32_t>(value, "--layer expects a zero-based index");
+        } else if (trace && flag == "--layers" && !view.layers) {
+            view.layers = positive_number(value, "--layers requires a positive integer");
+        } else if (!trace || flag != "--flash-attn" || !view.device.parse(flag, value)) {
+            throw UsageError("invalid or duplicate option: " + std::string{flag});
+        }
     }
+    if (report.values && report.format != "json")
+        throw UsageError("--values requires --format json");
+    if (report.layer && view.layers && *report.layer >= *view.layers)
+        throw UsageError("--layer must be smaller than --layers");
+    view.ops |= report.layer.has_value() || report.check_finite || report.format != "text";
+    return view;
+}
+
+void graph(const char* path, Args args, const lumen::cli::Diagnostics& log) {
+    const auto options = view_options(args, false).report;
+    const auto model = lumen::builtin_models().load(path);
+    log.debug("decoder blocks=", model->layer_count(), " format=", options.format);
+    if (options.layer && *options.layer >= model->layer_count())
+        throw UsageError("--layer outside model with " + std::to_string(model->layer_count()) +
+                         " layers");
+    if (options.format == "text" && !options.layer) {
+        model->print_graph(std::cout);
+        return;
+    }
+    lumen::cli::Report report{std::cout, log, options, false};
+    model->visit_graph([&](const auto& node) { report.graph_node(node); });
+    report.finish(true);
+}
+
+void trace(const char* path, Args args, const lumen::cli::Diagnostics& log) {
+    if (args.size() < 2)
+        throw UsageError("trace needs --ids or --text followed by input");
+    const auto input_count = args.size() > 2 && std::string_view{args[2]} == "--literal" ? 3U : 2U;
+    const auto view = view_options(args.subspan(input_count), true);
+    const auto input = args.first(input_count);
     std::vector<lumen::TokenId> ids;
 #ifdef LUMEN_TOKENIZER
-    if (!args.empty() && args.front() == std::string_view{"--text"}) {
-        ids = tokenize(path, args);
-    } else
+    if (std::string_view{input.front()} == "--text")
+        ids = tokenize(path, input);
+    else
 #endif
-    {
-        ids = parse_list<lumen::TokenId>(args, "--ids");
-    }
-    if (ids.empty()) {
+        ids = parse_list<lumen::TokenId>(input, "--ids");
+    if (ids.empty())
         throw UsageError("trace needs at least one token");
-    }
 
-    auto sequence =
-        lumen::CpuModel{path, 1, {}, device.attention()}.start_sequence(layers.value_or(4));
+    lumen::CpuModel model{path, 1, {}, view.device.attention()};
+    if (ids.size() > model.max_context())
+        throw std::length_error("trace input exceeds context limit " +
+                                std::to_string(model.max_context()));
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        if (ids[i] >= model.vocab_size())
+            throw std::out_of_range("position=" + std::to_string(i) + " token ID " +
+                                    std::to_string(ids[i]) + " outside vocabulary [0, " +
+                                    std::to_string(model.vocab_size()) + ")");
+    const auto layer = view.report.layer;
+    if (layer && *layer >= model.layer_count())
+        throw UsageError("--layer outside model with " + std::to_string(model.layer_count()) +
+                         " layers");
+    auto sequence = model.start_sequence(layer ? *layer + 1 : view.layers.value_or(4));
+    log.info("CPU trace tokens=", ids.size(), " executed_layers=", sequence.layer_count(),
+             " format=", view.report.format);
+    if (view.ops) {
+        lumen::cli::Report report{std::cout, log, view.report, true};
+        const lumen::TraceObserver observe = [&](const auto& event) { report.observe(event); };
+        try {
+            for (const auto id : ids) {
+                log.debug("step position=", sequence.position(), " token=", id);
+                sequence.trace_step(id, observe, layer);
+            }
+        } catch (...) {
+            if (std::cout)
+                report.finish(false);
+            throw;
+        }
+        report.finish(true);
+        return;
+    }
     for (const auto id : ids) {
         sequence.step(id);
         std::cout << "position=" << sequence.position() - 1 << " token=" << id << '\n';
@@ -200,7 +295,7 @@ struct ChatArgs {
 };
 #endif
 
-void generate(const char* path, Args args, bool chat = false) {
+void generate(const char* path, Args args, const lumen::cli::Diagnostics& log, bool chat = false) {
 #ifdef LUMEN_CHAT
     ChatArgs chat_args;
 #endif
@@ -291,7 +386,12 @@ void generate(const char* path, Args args, bool chat = false) {
         std::cerr << "prompt=";
         print_row<lumen::TokenId>(ids, std::cerr);
     }
-    const auto result = lumen::Engine{device.open(path)}.generate(ids, options);
+    lumen::Engine engine{device.open(path)};
+    log.info("backend=", engine.backend_info().name, " prompt_tokens=", ids.size());
+    log.debug("vocab=", engine.backend_info().vocab_size, " context=", engine.max_context(),
+              " max_new_tokens=", options.max_new_tokens);
+    const auto result = engine.generate(ids, options);
+    log.info("generated=", result.tokens.size(), " position=", result.position);
     if (options.on_logits) {
         using enum lumen::StopReason;
         const auto reason = result.stop_reason;
@@ -310,14 +410,13 @@ void generate(const char* path, Args args, bool chat = false) {
     print_row<lumen::TokenId>(result.tokens);
 }
 
-void run(std::string_view command, const char* path, Args args) {
+void run(std::string_view command, const char* path, Args args,
+         const lumen::cli::Diagnostics& log) {
     std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
     if (command == "inspect") {
         lumen::inspect(path, inspect_options(args), std::cout);
     } else if (command == "graph") {
-        if (!args.empty())
-            throw UsageError("graph expects only a GGUF path");
-        lumen::builtin_models().load(path)->print_graph(std::cout);
+        graph(path, args, log);
 #ifdef LUMEN_TOKENIZER
     } else if (command == "tokenize") {
         print_row<lumen::TokenId>(tokenize(path, args));
@@ -327,12 +426,12 @@ void run(std::string_view command, const char* path, Args args) {
 #endif
 #ifdef LUMEN_CHAT
     } else if (command == "chat") {
-        generate(path, args, true);
+        generate(path, args, log, true);
 #endif
     } else if (command == "trace") {
-        trace(path, args);
+        trace(path, args, log);
     } else if (command == "generate") {
-        generate(path, args);
+        generate(path, args, log);
     } else if (command == "embed") {
         const auto ids = parse_list<lumen::TokenId>(args, "--ids");
         lumen::CpuModel model{path};
@@ -350,23 +449,37 @@ void run(std::string_view command, const char* path, Args args) {
 } // namespace
 
 auto main(int argc, char** argv) -> int {
+    lumen::cli::Diagnostics log{"lumen"};
+    try {
+        log.configure(argc, argv);
+    } catch (const UsageError& e) {
+        log.error(e);
+        return 2;
+    }
     const Args args{argv, static_cast<std::size_t>(argc)};
     if ((args.size() == 2 || args.size() == 3) && args.back() == std::string_view{"--help"}) {
-        std::cout << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
+        std::cout << usage << lumen::cli::log_usage << lumen::cli::device_usage
+                  << lumen::cli::sampling_usage;
         return 0;
     }
     if (args.size() < 3) {
-        std::cerr << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
+        std::cerr << usage << lumen::cli::log_usage << lumen::cli::device_usage
+                  << lumen::cli::sampling_usage;
         return 2;
     }
     try {
-        run(args[1], args[2], args.subspan(3));
+        std::cout.exceptions(std::ios::badbit | std::ios::failbit);
+        log.info("command=", args[1], " model=", args[2]);
+        run(args[1], args[2], args.subspan(3), log);
+        std::cout.flush();
+        log.debug("completed ", args[1]);
     } catch (const UsageError& error) {
-        std::cerr << error.what() << '\n'
-                  << usage << lumen::cli::device_usage << lumen::cli::sampling_usage;
+        log.error(error, args[1], " | ");
+        std::cerr << usage << lumen::cli::log_usage << lumen::cli::device_usage
+                  << lumen::cli::sampling_usage;
         return 2;
     } catch (const std::exception& error) {
-        std::cerr << "lumen: " << args[2] << ": " << error.what() << '\n';
+        log.error(error, args[1], " | ", args[2], " | ");
         return 1;
     }
 }

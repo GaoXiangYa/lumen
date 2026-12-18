@@ -1,5 +1,6 @@
 #include "benchmark.hpp"
 #include "device.hpp"
+#include "diagnostics.hpp"
 
 #include <charconv>
 #include <iomanip>
@@ -325,10 +326,17 @@ void trace(const Report& report) {
 } // namespace
 
 auto main(int argc, char** argv) -> int {
+    lumen::cli::Diagnostics log{"lumen-bench"};
+    try {
+        log.configure(argc, argv);
+    } catch (const lumen::cli::UsageError& error) {
+        log.error(error);
+        return 2;
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "-h" || arg == "--help") {
-            std::cout << help << lumen::cli::device_usage
+            std::cout << help << lumen::cli::log_usage << lumen::cli::device_usage
                       << "CPU thread limit: " << lumen::CpuModel::max_threads() << '\n';
             return 0;
         }
@@ -337,15 +345,21 @@ auto main(int argc, char** argv) -> int {
     try {
         args = parse(argc, argv);
     } catch (const std::invalid_argument& error) {
-        std::cerr << "lumen-bench: " << error.what() << '\n' << help;
+        log.error(error);
+        std::cerr << help;
         return 2;
     }
     try {
+        std::cout.exceptions(std::ios::badbit | std::ios::failbit);
+        log.info("model=", args.model, " repetitions=", args.options.repeats);
+        log.debug("prompt=", args.options.prompt, " generate=", args.options.generate,
+                  " warmup=", args.options.warmup);
         const auto report = run(args.model, args.options);
         trace(report);
         (args.json ? json : table)(args, report, peak_rss_mib());
+        std::cout.flush();
     } catch (const std::exception& error) {
-        std::cerr << "lumen-bench: " << args.model << ": " << error.what() << '\n';
+        log.error(error, args.model, " | ");
         return 1;
     }
 }

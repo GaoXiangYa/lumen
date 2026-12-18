@@ -1,6 +1,7 @@
 #include "arguments.hpp"
 #include "cpu.hpp"
 #include "device.hpp"
+#include "diagnostics.hpp"
 #ifdef LUMEN_CUDA
 #include <lumen/cuda_backend.hpp>
 #endif
@@ -43,9 +44,9 @@ auto parse_ids(std::string_view value) -> std::vector<TokenId> {
     }
 }
 
-auto run(std::span<char*> args) -> int {
+auto run(std::span<char*> args, const lumen::cli::Diagnostics& log) -> int {
     if (args.size() == 2 && std::string_view{args[1]} == "--help") {
-        std::cout << usage << lumen::cli::device_usage;
+        std::cout << usage << lumen::cli::log_usage << lumen::cli::device_usage;
         return 0;
     }
     if (args.size() < 4) {
@@ -108,6 +109,8 @@ auto run(std::span<char*> args) -> int {
         throw UsageError("invalid evaluation parameters");
     }
     const std::filesystem::path model = args[2];
+    log.info("mode=", mode, " model=", model);
+    log.debug("device=", device.is_cuda() ? "cuda" : "cpu", " threads=", threads);
     LayerReader trace = cpu_layers;
 #ifdef LUMEN_CUDA
     if (device.is_cuda())
@@ -159,18 +162,25 @@ auto run(std::span<char*> args) -> int {
     }
     const auto result = evaluate(device.open(model, threads), ref, tolerance, trace);
     write_report(std::cout, result, ref, tolerance, build, threads);
+    if (result.first_difference)
+        log.warn("reference mismatch, see the JSON report");
     return result.first_difference ? 1 : 0;
 }
 } // namespace
 
 int main(int argc, char** argv) {
+    lumen::cli::Diagnostics log{"lumen-eval"};
     try {
+        log.configure(argc, argv);
         std::cout.exceptions(std::ios::badbit | std::ios::failbit);
-        return run({argv, static_cast<std::size_t>(argc)});
+        const auto status = run({argv, static_cast<std::size_t>(argc)}, log);
+        std::cout.flush();
+        return status;
     } catch (const lumen::cli::UsageError& error) {
-        std::cerr << error.what() << '\n' << usage << lumen::cli::device_usage;
+        log.error(error);
+        std::cerr << usage << lumen::cli::log_usage << lumen::cli::device_usage;
     } catch (const std::exception& error) {
-        std::cerr << "lumen-eval: " << error.what() << '\n';
+        log.error(error, argc > 2 ? argv[2] : "evaluation", " | ");
     }
     return 2;
 }

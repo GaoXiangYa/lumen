@@ -9,6 +9,7 @@ enum class Sample {
     classroom,
     tokenizer,
     numeric,
+    nonfinite,
     f16,
     projection,
     decoder,

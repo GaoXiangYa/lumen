@@ -18,7 +18,11 @@ foreach(field IN ITEMS "warmup=1" "repetitions=2" "peak_rss_mib" "load_ms" "ttft
     endif()
 endforeach()
 
-bench(0 "output_ids" numeric.gguf -p 1 -n 3 -w 0 -r 1 -o json)
+bench(0 "output_ids" numeric.gguf -p 1 -n 3 -w 0 -r 1 -o json --log-level debug)
+string(FIND "${error}" "[debug] lumen-bench" debug)
+if(debug EQUAL -1)
+    message(FATAL_ERROR "Missing benchmark debug log")
+endif()
 string(JSON count LENGTH "${report}" output_ids)
 string(JSON first GET "${report}" output_ids 0)
 string(JSON second GET "${report}" output_ids 1)

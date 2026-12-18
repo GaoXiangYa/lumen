@@ -1,0 +1,5 @@
+#pragma once
+#include <string_view>
+namespace lumen::cli {
+inline constexpr std::string_view html = R"LUMEN_HTML(@report_html@)LUMEN_HTML";
+}

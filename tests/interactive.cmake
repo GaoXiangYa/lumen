@@ -14,6 +14,7 @@ endfunction()
 
 dialogue(turns "\n/help\nx\ny\n/clear\nz\n/exit\nignored\n" 0 "bc\nbc\nbc\n" "history cleared"
     -m generation.gguf)
+dialogue(debug "x\n" 0 "bc\n" "[debug] lumen-cli | prompt_tokens=3" generation.gguf --log-level debug)
 dialogue(flash "x\n" 0 "bc\n" "" generation.gguf --flash-attn on)
 dialogue(initial "y\n" 0 "bc\nbc\n" "" generation.gguf -p x)
 dialogue(limit "x\n" 0 "b\n" "token limit" --model generation.gguf -n 1)

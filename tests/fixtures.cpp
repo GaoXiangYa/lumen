@@ -23,6 +23,7 @@ auto main() -> int {
     write_sample("generation.gguf", Sample::generation);
     write_sample("session.gguf", Sample::session);
     write_sample("numeric.gguf", Sample::numeric);
+    write_sample("nonfinite.gguf", Sample::nonfinite);
     write_sample("tokenizer.gguf", Sample::tokenizer);
     write_sample("explicit.gguf", Sample::explicit_layers);
     write_sample("moe.gguf", Sample::wrong_arch);

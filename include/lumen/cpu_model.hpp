@@ -42,6 +42,7 @@ class CpuModel final : public Backend {
     [[nodiscard]] auto cache_stats() const -> CacheStats override;
     void clear_cache() override;
 
+    [[nodiscard]] auto layer_count() const -> std::size_t;
     [[nodiscard]] auto hidden_size() const -> std::size_t;
     [[nodiscard]] auto vocab_size() const -> std::size_t;
     [[nodiscard]] auto max_context() const -> std::size_t;

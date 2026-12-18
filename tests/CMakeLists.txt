@@ -46,6 +46,10 @@ add_test(NAME schedule_example COMMAND lumen-schedule deep.gguf)
 set_tests_properties(schedule_example PROPERTIES FIXTURES_REQUIRED models LABELS cli
     PASS_REGULAR_EXPRESSION "round=3 id=1 phase=prefill processed=0 position=6 cancelled.*id=3.*finished")
 
+add_test(NAME debug_cli COMMAND ${CMAKE_COMMAND}
+    "-DCLI=$<TARGET_FILE:lumen>" -P "${CMAKE_CURRENT_SOURCE_DIR}/debug.cmake")
+set_tests_properties(debug_cli PROPERTIES FIXTURES_REQUIRED models LABELS cli)
+
 add_test(NAME benchmark_cli COMMAND ${CMAKE_COMMAND}
     "-DCLI=$<TARGET_FILE:lumen-bench>" -P "${CMAKE_CURRENT_SOURCE_DIR}/bench.cmake")
 set_tests_properties(benchmark_cli PROPERTIES FIXTURES_REQUIRED models LABELS cli)

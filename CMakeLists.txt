@@ -140,7 +140,11 @@ target_link_libraries(lumen-graph-example PRIVATE lumen_core)
 add_executable(lumen-schedule examples/schedule.cpp)
 target_link_libraries(lumen-schedule PRIVATE lumen_core)
 
-add_executable(lumen apps/lumen.cpp)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS apps/report.html)
+file(READ apps/report.html report_html)
+configure_file(apps/report_html.hpp.in report_html.hpp @ONLY)
+add_executable(lumen apps/lumen.cpp apps/report.cpp)
+target_include_directories(lumen PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(lumen PRIVATE lumen_core)
 
 if(BUILD_TESTING)
