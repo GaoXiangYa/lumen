@@ -37,6 +37,10 @@ target_link_libraries(lumen_fixtures PRIVATE gguf_sample)
 add_test(NAME make_fixtures COMMAND lumen_fixtures)
 set_tests_properties(make_fixtures PROPERTIES FIXTURES_SETUP models LABELS cli)
 
+add_test(NAME graph_example COMMAND lumen-graph-example classroom.gguf)
+set_tests_properties(graph_example PROPERTIES FIXTURES_REQUIRED models LABELS cli
+    PASS_REGULAR_EXPRESSION "Linear %0.*ReLU %1.*Add %2 %0.*tokens 1 2 0 1")
+
 add_test(NAME schedule_example COMMAND lumen-schedule deep.gguf)
 set_tests_properties(schedule_example PROPERTIES FIXTURES_REQUIRED models LABELS cli
     PASS_REGULAR_EXPRESSION "round=3 id=1 phase=prefill processed=0 position=6 cancelled.*id=3.*finished")
@@ -59,6 +63,7 @@ cli_test(summary 0 "1 DeltaNet, 1 full attention;tied to token_embd;Total: 224 b
 cli_test(directory 0 "Recurrent (FP32): 32 bytes;Convolution (FP32): 64 bytes;Total: 128 bytes;blk.0.ssm_conv1d.weight [3, 8] f32 | 96 bytes @" inspect tiny.gguf --tensors --context 4)
 cli_test(explicit_layers 0 "independent;Required tensor shapes: OK" inspect explicit.gguf)
 cli_test(graph 0 "qwen35 | 8 decoder blocks;%0 = input [4];DeltaNet %2 %3;SwiGLU %8 %9;block 7;FullAttention %2;Linear(vocabulary) [3]" graph deep.gguf)
+cli_test(graph_local_only 1 "unsupported GGUF architecture: classroom" graph classroom.gguf)
 cli_test(graph_unknown 1 "unsupported GGUF architecture: qwen35moe" graph moe.gguf)
 cli_test(graph_extra 2 "graph expects only a GGUF path" graph deep.gguf --extra)
 cli_test(generate_unknown 1 "unsupported GGUF architecture: qwen35moe" generate moe.gguf --ids 1)

@@ -44,6 +44,26 @@ void align(Bytes& bytes) {
 } // namespace
 
 auto make_gguf(Sample sample) -> std::string {
+    if (sample == Sample::classroom) {
+        // Independent architecture with one FP32 matrix and no qwen35 metadata.
+        Bytes file = "GGUF";
+        u32(file, 3);
+        u64(file, 1);
+        u64(file, 1);
+        string_field(file, "general.architecture");
+        u32(file, 8);
+        string_field(file, "classroom");
+        string_field(file, "transition.weight");
+        u32(file, 2);
+        u64(file, 3);
+        u64(file, 3);
+        u32(file, f32);
+        u64(file, 0);
+        align(file);
+        for (float x : {0.F, -1.F, 2.F, 2.F, 0.F, -1.F, -1.F, 2.F, 0.F})
+            u32(file, std::bit_cast<std::uint32_t>(x));
+        return file;
+    }
     Bytes metadata;
     std::uint64_t entries = 0;
     const auto field = [&](std::string_view key, std::uint32_t type) {

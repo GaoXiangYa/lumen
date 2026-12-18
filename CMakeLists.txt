@@ -133,6 +133,9 @@ target_include_directories(lumen-bench PRIVATE apps)
 target_compile_definitions(lumen-bench PRIVATE
     LUMEN_BENCH_BUILD="${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} $<CONFIG>")
 
+add_executable(lumen-graph-example examples/graph_model.cpp)
+target_link_libraries(lumen-graph-example PRIVATE lumen_core)
+
 add_executable(lumen-schedule examples/schedule.cpp)
 target_link_libraries(lumen-schedule PRIVATE lumen_core)
 

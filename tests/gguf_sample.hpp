@@ -6,6 +6,7 @@ namespace lumen::test {
 
 enum class Sample {
     normal,
+    classroom,
     tokenizer,
     numeric,
     f16,

@@ -16,6 +16,7 @@ void write_sample(const std::filesystem::path& path, Sample sample) {
 } // namespace
 
 auto main() -> int {
+    write_sample("classroom.gguf", Sample::classroom);
     write_sample("tiny.gguf", Sample::normal);
     write_sample("decoder.gguf", Sample::decoder);
     write_sample("deep.gguf", Sample::deep_decoder);
