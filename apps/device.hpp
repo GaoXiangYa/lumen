@@ -1,10 +1,7 @@
 #pragma once
 
 #include "arguments.hpp"
-#include <lumen/cpu_model.hpp>
-#ifdef LUMEN_CUDA
-#include <lumen/cuda_backend.hpp>
-#endif
+#include <lumen/model.hpp>
 
 namespace lumen::cli {
 inline constexpr auto device_usage =
@@ -48,14 +45,11 @@ class DeviceArgs {
     [[nodiscard]] auto is_cuda() const noexcept -> bool { return cuda_; }
     [[nodiscard]] auto open(const std::filesystem::path& model,
                             int threads = 1) const -> std::unique_ptr<Backend> {
-#ifdef LUMEN_CUDA
-        if (cuda_) {
-            if (threads != 1)
-                throw UsageError("--threads is for CPU evaluation");
-            return make_cuda_backend(model, 32, {}, attention());
-        }
-#endif
-        return std::make_unique<CpuModel>(model, threads, CacheOptions{}, attention());
+        if (cuda_ && threads != 1)
+            throw UsageError("--threads is for CPU evaluation");
+        return load_backend(model, {.device = cuda_ ? Device::cuda : Device::cpu,
+                                    .threads = threads,
+                                    .attention = attention()});
     }
 
   private:

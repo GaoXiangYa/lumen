@@ -6,6 +6,7 @@
 #include <lumen/cpu_model.hpp>
 #include <lumen/engine.hpp>
 #include <lumen/inspect.hpp>
+#include <lumen/model.hpp>
 #ifdef LUMEN_TOKENIZER
 #include <lumen/tokenizer.hpp>
 #endif
@@ -28,6 +29,7 @@ constexpr std::string_view usage =
     "Usage: lumen inspect MODEL.gguf [--context N] [--tensors]\n"
     "  --context N  Estimate per-request state for N positions (default up to 4096)\n"
     "  --tensors    List names, GGUF dimensions, encodings, byte sizes and offsets\n"
+    "       lumen graph MODEL.gguf\n"
 #ifdef LUMEN_TOKENIZER
     "       lumen trace MODEL.gguf --text TEXT [--literal] [--layers N] [--flash-attn on|off]\n"
     "       lumen generate MODEL.gguf --prompt TEXT [options]\n"
@@ -312,6 +314,10 @@ void run(std::string_view command, const char* path, Args args) {
     std::cout << std::setprecision(std::numeric_limits<float>::max_digits10);
     if (command == "inspect") {
         lumen::inspect(path, inspect_options(args), std::cout);
+    } else if (command == "graph") {
+        if (!args.empty())
+            throw UsageError("graph expects only a GGUF path");
+        lumen::builtin_models().load(path)->print_graph(std::cout);
 #ifdef LUMEN_TOKENIZER
     } else if (command == "tokenize") {
         print_row<lumen::TokenId>(tokenize(path, args));

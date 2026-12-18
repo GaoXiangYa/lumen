@@ -1,10 +1,8 @@
 #include "benchmark.hpp"
 #include "scheduled.hpp"
 
+#include <lumen/model.hpp>
 #include <lumen/sampler.hpp>
-#ifdef LUMEN_CUDA
-#include <lumen/cuda_backend.hpp>
-#endif
 
 #include <chrono>
 #include <cmath>
@@ -135,28 +133,23 @@ auto run(const std::filesystem::path& path, const Options& options) -> Report {
         throw std::invalid_argument("prompt length and repetitions must be positive");
     }
     const auto start = Clock::now();
-    std::unique_ptr<Backend> model;
-    if (options.use_cuda) {
-#ifdef LUMEN_CUDA
-        if (options.profile || options.threads != 1)
-            throw std::invalid_argument("CPU-only benchmark options");
-        model = make_cuda_backend(path, 32, options.cache, options.attention);
-#else
-        throw std::invalid_argument("CUDA is disabled");
-#endif
-    } else {
-        model = std::make_unique<CpuModel>(path, options.threads, options.cache, options.attention);
-    }
+    if (options.use_cuda && (options.profile || options.threads != 1))
+        throw std::invalid_argument("CPU-only benchmark options");
+    auto definition = builtin_models().load(path);
+    const auto layers = definition->layer_count();
+    auto model = std::move(*definition)
+                     .create_backend({.device = options.use_cuda ? Device::cuda : Device::cpu,
+                                      .threads = options.threads,
+                                      .cache = options.cache,
+                                      .attention = options.attention});
     const auto info = model->info();
     if (options.prompt > info.max_context || options.generate > info.max_context - options.prompt)
         throw std::length_error("prompt plus generation exceeds context limit " +
                                 std::to_string(info.max_context));
     if (options.requests) {
-        const auto layers =
-#ifdef LUMEN_CUDA
-            options.use_cuda ? cuda_layer_count(*model) :
-#endif
-                             dynamic_cast<CpuModel&>(*model).start_sequence().layer_count();
+        // Include the CPU backend's lazy decoder materialization in load time.
+        if (!options.use_cuda)
+            (void)model->create_sequence();
         return run_scheduled(std::move(model), options, layers, ms(Clock::now() - start));
     }
     auto sequence = model->create_sequence();
@@ -180,11 +173,6 @@ auto run(const std::filesystem::path& path, const Options& options) -> Report {
             throw std::runtime_error("non-reproducible greedy output between repetitions");
         }
     }
-    const auto layers =
-#ifdef LUMEN_CUDA
-        options.use_cuda ? cuda_layer_count(*model) :
-#endif
-                         dynamic_cast<const CpuSequence&>(*sequence).layer_count();
     return {layers, load_ms, std::move(reference), summarize(options, runs)};
 }
 } // namespace lumen::bench

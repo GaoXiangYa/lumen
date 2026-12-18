@@ -1,6 +1,9 @@
 #include "arguments.hpp"
 #include "cpu.hpp"
 #include "device.hpp"
+#ifdef LUMEN_CUDA
+#include <lumen/cuda_backend.hpp>
+#endif
 #include "json.hpp"
 #include "qwen35.hpp"
 #include "revision.hpp"
